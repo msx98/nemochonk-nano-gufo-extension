@@ -48,12 +48,18 @@ template<typename T> T sym(void* h,const char* s){auto p=dlsym(h,s);if(!p)throw 
 struct K {
   using G=int(*)(int,const void*,const void*,void*,int,int,int);
   using A=int(*)(int,const void*,const void*,const void*,void*,int,int,int);
+  using C=int(*)(int,const void*,const void*,void*,void*,int,int);
+  using B=int(*)(int,const void*,const void*,const void*,const void*,const void*,void*,int,int,int);
   void* h;
   G gemm;
   A attn;
-  explicit K(const char* path):h(dlopen(path,RTLD_NOW|RTLD_LOCAL)),gemm(nullptr),attn(nullptr) {
+  C pack;
+  B attn_bf16;
+  explicit K(const char* path):h(dlopen(path,RTLD_NOW|RTLD_LOCAL)),gemm(nullptr),attn(nullptr),pack(nullptr),attn_bf16(nullptr) {
     if(!h) throw std::runtime_error(dlerror());
     gemm=sym<G>(h,"nv_gemm");attn=sym<A>(h,"nv_attention");
+    pack=reinterpret_cast<C>(dlsym(h,"nv_convert_kv_bf16"));
+    attn_bf16=reinterpret_cast<B>(dlsym(h,"nv_attention_bf16_kv"));
   }
 };
 std::mt19937 rng(13);
@@ -91,12 +97,21 @@ void gemm(K& opt,K& ref,int m,int n,int k) {
 void attention(K& opt,K& ref,int tokens,int heads,float scale,bool reference=true) {
   const size_t n=size_t(tokens)*heads*128;
   Buf<float> q(n),k(n),v(n),out(n);
+  const size_t padded_n=size_t((tokens+63)/64*64)*heads*128;
+  Buf<uint16_t> kb(padded_n),vb(padded_n);
   q.put(data(n,scale));k.put(data(n,scale));v.put(data(n,1.f));
   auto run=[&](K& z){return z.attn(0,q.p,k.p,v.p,out.p,tokens,heads,128);};
   double old=0;std::vector<float> baseline;
   if(reference){old=time([&]{return run(ref);});baseline=out.get();}
-  double now=time([&]{return run(opt);});
-  std::cout<<"attention tokens="<<tokens<<" heads="<<heads<<" scale="<<scale<<" old_ms="<<old<<" new_ms="<<now;
+  const bool packed=opt.pack&&opt.attn_bf16;
+  double pack_ms=0;
+  if(packed)pack_ms=time([&]{return opt.pack(0,k.p,v.p,kb.p,vb.p,int(n),int(padded_n));});
+  double attn_ms=time([&]{
+    if(packed)return opt.attn_bf16(0,q.p,k.p,v.p,kb.p,vb.p,out.p,tokens,heads,128);
+    return run(opt);
+  });
+  double now=pack_ms+attn_ms;
+  std::cout<<"attention tokens="<<tokens<<" heads="<<heads<<" scale="<<scale<<" old_ms="<<old<<" new_ms="<<now<<" pack_ms="<<pack_ms<<" attn_ms="<<attn_ms;
   if(reference){std::cout<<" speedup="<<old/now;compare(out.get(),baseline);}else {
     auto res=out.get();for(float x:res)if(!std::isfinite(x))throw std::runtime_error("nonfinite full attention");
   }

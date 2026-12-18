@@ -123,6 +123,9 @@ using RmsFn = int (*)(int, const void*, void*, const void*, int, int, float);
 using AddFn = int (*)(int, void*, const void*, int);
 using RopeFn = int (*)(int, void*, void*, int, int, int, int, float);
 using AttnFn = int (*)(int, const void*, const void*, const void*, void*, int, int, int);
+using ConvertKvFn = int (*)(int, const void*, const void*, void*, void*, int, int);
+using AttnBf16Fn = int (*)(int, const void*, const void*, const void*, const void*, const void*,
+                           void*, int, int, int);
 using SiluFn = int (*)(int, const void*, const void*, void*, int);
 using GeluFn = int (*)(int, void*, int);
 using PatchifyFn = int (*)(int, const void*, void*, int, int, int, int, int);
@@ -138,6 +141,8 @@ struct Kernels {
   AddFn add{};
   RopeFn rope{};
   AttnFn attention{};
+  ConvertKvFn convert_kv_bf16{};
+  AttnBf16Fn attention_bf16_kv{};
   SiluFn silu_mul{};
   GeluFn gelu_tanh{};
   PatchifyFn patchify{};
@@ -155,6 +160,8 @@ struct Kernels {
     add = Load<AddFn>("nv_add");
     rope = Load<RopeFn>("nv_rope");
     attention = Load<AttnFn>("nv_attention");
+    convert_kv_bf16 = Load<ConvertKvFn>("nv_convert_kv_bf16");
+    attention_bf16_kv = Load<AttnBf16Fn>("nv_attention_bf16_kv");
     silu_mul = Load<SiluFn>("nv_silu_mul");
     gelu_tanh = Load<GeluFn>("nv_gelu_tanh");
     patchify = Load<PatchifyFn>("nv_patchify");
@@ -172,6 +179,7 @@ struct WeightRef {
 
 struct WorkspacePlan {
   std::size_t patches{}, x{}, norm{}, q{}, k{}, v{}, tmp{}, gate{}, up{}, image{};
+  std::size_t k_bf16{}, v_bf16{};
   std::size_t bytes{};
 };
 
@@ -192,7 +200,11 @@ WorkspacePlan PlanWorkspace(int tokens, int image_pixels) {
   p.k = take(n * 2048);
   p.v = take(n * 2048);
   p.tmp = take(std::max(n * 2048, m * 3072));
-  p.gate = take(std::max(n * 6144, m * 8192));
+  const std::size_t padded_tokens = (n + 63) / 64 * 64;
+  const std::size_t kv_bf16_bytes = padded_tokens * 2048 * sizeof(std::uint16_t);
+  p.gate = take(std::max(std::max(n * 6144, m * 8192), 2 * kv_bf16_bytes / sizeof(float)));
+  p.k_bf16 = p.gate;
+  p.v_bf16 = p.gate + AlignBytes(kv_bf16_bytes);
   p.up = take(n * 6144);
   p.image = take(static_cast<std::size_t>(image_pixels));
   p.bytes = cursor;
@@ -420,7 +432,11 @@ struct VisionTower::Impl {
       gemm(ptr(plan.norm), p + "attention.wv.weight", ptr(plan.v), tokens, 2048, 2048);
       Check(k.rope(ord, ptr(plan.q), ptr(plan.k), tokens, 16, 128, grid.patch_cols,
                    VisionSpec::kRopeTheta));
-      Check(k.attention(ord, ptr(plan.q), ptr(plan.k), ptr(plan.v), ptr(plan.tmp), tokens, 16, 128));
+      const int padded_tokens = (tokens + 63) / 64 * 64;
+      Check(k.convert_kv_bf16(ord, ptr(plan.k), ptr(plan.v), ptr(plan.k_bf16),
+                              ptr(plan.v_bf16), tokens * 16 * 128, padded_tokens * 16 * 128));
+      Check(k.attention_bf16_kv(ord, ptr(plan.q), ptr(plan.k), ptr(plan.v), ptr(plan.k_bf16),
+                                ptr(plan.v_bf16), ptr(plan.tmp), tokens, 16, 128));
       gemm(ptr(plan.tmp), p + "attention.wo.weight", ptr(plan.q), tokens, 2048, 2048);
       Check(k.add(ord, ptr(plan.x), ptr(plan.q), tokens * 2048));
       norm(ptr(plan.x), ptr(plan.norm), p + "ffn_norm.weight", tokens, 2048);

@@ -68,19 +68,28 @@ matrix-core multiplication; softmax max/sum and residual updates remain FP32.
 The scalar FP32-activation kernels remain available with
 `NEMOCHONK_VISION_REFERENCE=1` set before starting Gufo. The optimized path
 uses 64x64 GEMM tiles and 32x64 (ROCm) / 16x64 (CUDA) noncausal attention
-tiles, FP32 online softmax, and no additional full-image allocation or N^2
-attention matrix. It preserves the 1540px preprocessing limit.
+tiles, FP32 online softmax, and no N^2 attention matrix. It preserves the
+1540px preprocessing limit.
+
+Each vision layer converts its FP32 K and V tensors once to BF16 (zero-padded
+to a multiple of 64 key rows) into a workspace region reused later by the MLP
+gate buffer. The packed attention path loads K/V BF16 fragments directly from
+global memory instead of converting and staging them into shared memory for
+every query tile; the original FP32/reference paths remain unchanged.
 
 Kernel correctness/performance can be compared using
 `tools/vision_kernel_test.cpp` with an optimized library and a saved scalar
 reference library (or a separate copy of the optimized library; the test
-selects scalar reference mode on its first call). On gfx1151 with production-style pinned UMA allocations,
-12100-patch, 16-head attention improved from 6716 to 1655 ms (4.06x),
-relative RMSE 0.00232 against the scalar output. 1024-patch attention was
-44.3 to 7.0 ms, and 1024x2048x2048 GEMM was 4.26 to 2.99 ms.
-CUDA was also verified: 1024-patch attention 7.34 to 2.01 ms with relative
-RMSE 0.00232, and GEMM 1.57 to 0.44 ms. These are kernel measurements, not
-end-to-end image timings.
+selects scalar reference mode on its first call). On gfx1151 with
+production-style pinned UMA allocations, 12100-patch, 16-head attention
+improved from 1655 ms to 286 ms including 3.3 ms of K/V conversion (5.78x),
+relative RMSE 0.00232 against the scalar output; device-memory measurements
+improved from 1374 to 252 ms (5.44x). 1024-patch attention was 44.3 to
+2.0 ms under pinned UMA.
+Full 1540x1540 tower encoding (30 layers, 12100 patch tokens) improved from
+65.0 s to 23.5 s (2.77x) with identical embedding checksums to 3 decimals.
+CUDA was also verified: 12100-patch attention improved from 259 to 71 ms
+(3.65x), relative RMSE 0.00232 against the scalar output.
 
 ## Integration hooks (owner files not edited)
 
