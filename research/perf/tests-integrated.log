@@ -1,0 +1,128 @@
+PASS gemm rows=16 cols=256 batch=7 scales=0 max_abs=0.0193725 max_rel=0.181102 tol=0.460675 argmax_ok=1
+PASS gemm rows=16 cols=256 batch=7 scales=1 max_abs=0 max_rel=0 tol=0.0292334 argmax_ok=1
+PASS gemm rows=8 cols=4096 batch=64 scales=1 max_abs=7.62939e-06 max_rel=4.56788e-06 tol=0.115602 argmax_ok=1
+PASS gemm rows=4 cols=12288 batch=8 scales=1 max_abs=1.52588e-05 max_rel=4.97074e-07 tol=0.241032 argmax_ok=1
+PASS gemm_tn rows=16 cols=256 batch=7 scales=0 max_abs=0 tol=0.0374817
+PASS gemm_tn rows=16 cols=256 batch=7 scales=1 max_abs=0 tol=0.0361424
+PASS gemm_tn rows=8 cols=4096 batch=64 scales=1 max_abs=0 tol=0.143909
+PASS gemm_tn rows=4 cols=12288 batch=8 scales=1 max_abs=0 tol=0.143101
+PASS gemv_tn rows=128 cols=3072 scales=0 ws_bytes=16384 max_abs=3.33786e-06 tol=0.0261648
+PASS gemv_tn rows=128 cols=3072 scales=1 ws_bytes=16384 max_abs=9.53674e-07 tol=0.0262062
+PASS gemv_tn rows=3072 cols=768 scales=1 ws_bytes=196608 max_abs=4.76837e-07 tol=0.0184981
+PASS gemv_tn rows=4096 cols=3072 scales=1 ws_bytes=131072 max_abs=1.90735e-06 tol=0.0291346
+PASS gemv_tn rows=16384 cols=256 scales=1 ws_bytes=524288 max_abs=2.38419e-07 tol=0.0111776
+PASS gemv_tn rows=131072 cols=32 scales=0 ws_bytes=0 max_abs=4.76837e-07 tol=0.00389245
+PASS gemv_tn_batch rows=128 cols=3072 batch=4 scales=0 rm_abs=0 tn_abs=4.76837e-06 tol=0.0296177
+PASS gemv_tn_batch rows=128 cols=3072 batch=4 scales=1 rm_abs=0 tn_abs=9.53674e-07 tol=0.0334809
+PASS gemv_tn_batch rows=768 cols=3072 batch=3 scales=1 rm_abs=0 tn_abs=1.19209e-06 tol=0.0333048
+PASS gemv_tn_batch rows=16384 cols=256 batch=2 scales=1 rm_abs=0 tn_abs=1.19209e-07 tol=0.0104585
+PASS gemv_tn_batch rows=131072 cols=32 batch=5 scales=0 rm_abs=0 tn_abs=7.15256e-07 tol=0.00426297
+PASS wide_read/wide_write batch exact
+PASS read_norm vector and scalar paths
+PASS route batch exact
+PASS argmax full-vocab, ties, NaN, infinity
+PASS norm batch shared affine and reference (rms/layernorm/l2)
+PASS quant_round contiguous batch groups exact, quant_cast fused exact
+ALL PREFILL KERNEL TESTS PASS
+PASS gemm rows=16 cols=256 batch=7 scales=0 max_abs=0.0193706 max_rel=0.181105 tol=0.460675 argmax_ok=1
+PASS gemm rows=16 cols=256 batch=7 scales=1 max_abs=0 max_rel=0 tol=0.0292334 argmax_ok=1
+PASS gemm rows=8 cols=4096 batch=64 scales=1 max_abs=7.62939e-06 max_rel=4.56788e-06 tol=0.115602 argmax_ok=1
+PASS gemm rows=4 cols=12288 batch=8 scales=1 max_abs=1.52588e-05 max_rel=2.90444e-07 tol=0.241032 argmax_ok=1
+PASS gemm_tn rows=16 cols=256 batch=7 scales=0 max_abs=0 tol=0.0374816
+PASS gemm_tn rows=16 cols=256 batch=7 scales=1 max_abs=0 tol=0.0361424
+PASS gemm_tn rows=8 cols=4096 batch=64 scales=1 max_abs=0 tol=0.143909
+PASS gemm_tn rows=4 cols=12288 batch=8 scales=1 max_abs=0 tol=0.143101
+PASS gemv_tn rows=128 cols=3072 scales=0 ws_bytes=16384 max_abs=3.33786e-06 tol=0.0261648
+PASS gemv_tn rows=128 cols=3072 scales=1 ws_bytes=16384 max_abs=9.53674e-07 tol=0.0262062
+PASS gemv_tn rows=3072 cols=768 scales=1 ws_bytes=196608 max_abs=4.76837e-07 tol=0.0184981
+PASS gemv_tn rows=4096 cols=3072 scales=1 ws_bytes=131072 max_abs=1.90735e-06 tol=0.0291346
+PASS gemv_tn rows=16384 cols=256 scales=1 ws_bytes=524288 max_abs=2.38419e-07 tol=0.0111776
+PASS gemv_tn rows=131072 cols=32 scales=0 ws_bytes=0 max_abs=4.76837e-07 tol=0.00389245
+PASS gemv_tn_batch rows=128 cols=3072 batch=4 scales=0 rm_abs=0 tn_abs=4.76837e-06 tol=0.0296177
+PASS gemv_tn_batch rows=128 cols=3072 batch=4 scales=1 rm_abs=0 tn_abs=9.53674e-07 tol=0.0334809
+PASS gemv_tn_batch rows=768 cols=3072 batch=3 scales=1 rm_abs=0 tn_abs=1.19209e-06 tol=0.0333048
+PASS gemv_tn_batch rows=16384 cols=256 batch=2 scales=1 rm_abs=0 tn_abs=1.19209e-07 tol=0.0104585
+PASS gemv_tn_batch rows=131072 cols=32 batch=5 scales=0 rm_abs=0 tn_abs=7.15256e-07 tol=0.00426297
+PASS wide_read/wide_write batch exact
+PASS read_norm vector and scalar paths
+PASS route batch exact
+PASS argmax full-vocab, ties, NaN, infinity
+PASS norm batch shared affine and reference (rms/layernorm/l2)
+PASS quant_round contiguous batch groups exact, quant_cast fused exact
+ALL PREFILL KERNEL TESTS PASS
+PASS gemv_batch cols=64 B=1 max_abs_diff=0
+PASS gemv_batch cols=64 B=2 max_abs_diff=0
+PASS gemv_batch cols=64 B=3 max_abs_diff=0
+PASS gemv_batch cols=64 B=4 max_abs_diff=0
+PASS gemv_batch cols=64 B=5 max_abs_diff=0
+PASS gemv_batch cols=64 B=6 max_abs_diff=0
+PASS gemv_batch cols=64 B=7 max_abs_diff=0
+PASS gemv_batch cols=64 B=8 max_abs_diff=0
+PASS gemv_batch cols=35 B=1 max_abs_diff=1.19209e-07
+PASS gemv_batch cols=35 B=2 max_abs_diff=1.19209e-07
+PASS gemv_batch cols=35 B=3 max_abs_diff=1.19209e-07
+PASS gemv_batch cols=35 B=4 max_abs_diff=2.38419e-07
+PASS gemv_batch cols=35 B=5 max_abs_diff=2.38419e-07
+PASS gemv_batch cols=35 B=6 max_abs_diff=2.38419e-07
+PASS gemv_batch cols=35 B=7 max_abs_diff=2.38419e-07
+PASS gemv_batch cols=35 B=8 max_abs_diff=2.38419e-07
+PASS expert_up max_abs_diff=0.00149918
+PASS expert_down max_abs_diff=0.000823975
+PASS conv_batch B=1 max_abs_diff=0
+PASS conv_batch B=2 max_abs_diff=0
+PASS conv_batch B=5 max_abs_diff=0
+PASS gdp_chunk mix B=1 max_abs_diff=0
+PASS gdp_chunk state B=1 max_abs_diff=0
+PASS gdp_chunk mix B=3 max_abs_diff=0
+PASS gdp_chunk state B=3 max_abs_diff=0
+PASS gated_rms_batch max_abs_diff=2.38419e-07
+PASS cache_write KV batch exact
+PASS cache_write index batch exact
+PASS index_score_batch token=0 max_abs_diff=0
+PASS index_score_batch token=1 max_abs_diff=0
+PASS index_score_batch token=2 max_abs_diff=0
+PASS index_score_batch token=3 max_abs_diff=0
+PASS topk_batch token=0 len=2050 threshold=-3.98632 greater=2047 equal=1
+PASS topk_batch token=1 len=2051 threshold=-12.5 greater=2039 equal=12
+PASS topk_batch token=2 len=2052 threshold=0.5 greater=0 equal=2052
+PASS attention_batch base=100 B=3 identity max_abs_diff=6.10352e-05
+PASS attention_batch base=2048 B=2 topk max_abs_diff=0.00012207
+ALL T10 KERNEL TESTS PASS
+PASS gemv_batch cols=64 B=1 max_abs_diff=0
+PASS gemv_batch cols=64 B=2 max_abs_diff=0
+PASS gemv_batch cols=64 B=3 max_abs_diff=0
+PASS gemv_batch cols=64 B=4 max_abs_diff=0
+PASS gemv_batch cols=64 B=5 max_abs_diff=0
+PASS gemv_batch cols=64 B=6 max_abs_diff=0
+PASS gemv_batch cols=64 B=7 max_abs_diff=0
+PASS gemv_batch cols=64 B=8 max_abs_diff=0
+PASS gemv_batch cols=35 B=1 max_abs_diff=1.19209e-07
+PASS gemv_batch cols=35 B=2 max_abs_diff=1.19209e-07
+PASS gemv_batch cols=35 B=3 max_abs_diff=1.19209e-07
+PASS gemv_batch cols=35 B=4 max_abs_diff=2.38419e-07
+PASS gemv_batch cols=35 B=5 max_abs_diff=2.38419e-07
+PASS gemv_batch cols=35 B=6 max_abs_diff=2.38419e-07
+PASS gemv_batch cols=35 B=7 max_abs_diff=2.38419e-07
+PASS gemv_batch cols=35 B=8 max_abs_diff=2.38419e-07
+PASS expert_up max_abs_diff=0.00149918
+PASS expert_down max_abs_diff=0.000823975
+PASS conv_batch B=1 max_abs_diff=0
+PASS conv_batch B=2 max_abs_diff=0
+PASS conv_batch B=5 max_abs_diff=0
+PASS gdp_chunk mix B=1 max_abs_diff=0
+PASS gdp_chunk state B=1 max_abs_diff=0
+PASS gdp_chunk mix B=3 max_abs_diff=0
+PASS gdp_chunk state B=3 max_abs_diff=0
+PASS gated_rms_batch max_abs_diff=2.38419e-07
+PASS cache_write KV batch exact
+PASS cache_write index batch exact
+PASS index_score_batch token=0 max_abs_diff=0
+PASS index_score_batch token=1 max_abs_diff=0
+PASS index_score_batch token=2 max_abs_diff=0
+PASS index_score_batch token=3 max_abs_diff=0
+PASS topk_batch token=0 len=2050 threshold=-3.98632 greater=2047 equal=1
+PASS topk_batch token=1 len=2051 threshold=-12.5 greater=2039 equal=12
+PASS topk_batch token=2 len=2052 threshold=0.5 greater=0 equal=2052
+PASS attention_batch base=100 B=3 identity max_abs_diff=6.10352e-05
+PASS attention_batch base=2048 B=2 topk max_abs_diff=0.00012207
+ALL T10 KERNEL TESTS PASS

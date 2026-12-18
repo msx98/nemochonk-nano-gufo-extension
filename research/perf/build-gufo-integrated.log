@@ -1,0 +1,49 @@
+[0/2] Re-checking globbed directories...
+[1/2] Re-running CMake...
+-- gufo: compiling C and CXX through /usr/bin/ccache
+-- Found the following ICU libraries:
+--   uc (required): /home/ubuntu/gufo/deps/sysroot/usr/lib/x86_64-linux-gnu/libicuuc.so
+--   i18n (required): /home/ubuntu/gufo/deps/sysroot/usr/lib/x86_64-linux-gnu/libicui18n.so
+-- gufo: unshipped discovered extension nemochonk
+-- gufo: extension mode=explicit; included=[nemochonk;qwen;qwen38_flash_next;qwen4_35b_a3b]; excluded=[deepseek_v4_flash;embedding_gemma2;inkling2;loom;minimax_h3;qwen3_asr;qwen3_reranker;qwen3_tts;qwen_image_21]
+-- HIP: Using hipcc from relative path: /opt/rocm/bin/hipcc
+-- HIP_PLATFORM using hip_HIPCONFIG_EXECUTABLE: amd
+-- HIP: Using hipcc from relative path: /opt/rocm/bin/hipcc
+-- gufo: HIP target gfx1151
+-- Configuring done (2.8s)
+-- Generating done (0.1s)
+-- Build files have been written to: /app/gufo/volumes/gufo-latest/build/release
+[0/2] Re-checking globbed directories...
+[1/11] Building the Rust components (release)
+warning: unnecessary `unsafe` block
+   --> src/runtime/cache/cache_manifest/src/crc.rs:223:13
+    |
+223 |             unsafe { _mm_prefetch::<_MM_HINT_T0>(bytes.as_ptr().wrapping_add(256).cast()) };
+    |             ^^^^^^ unnecessary `unsafe` block
+    |
+    = note: `#[warn(unused_unsafe)]` (part of `#[warn(unused)]`) on by default
+
+warning: `gufo-cache-manifest` (lib) generated 1 warning
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.51s
+[2/11] Building CXX object CMakeFiles/gufo.dir/extensions/gufo/extension_registry.cpp.o
+[3/11] Building CXX object extensions/build/nemochonk/build/CMakeFiles/gufo_nemochonk.dir/app/gufo/extensions/nemochonk/src/residency.cpp.o
+[4/11] Linking CXX static library extensions/build/nemochonk/build/libgufo_nemochonk.a
+[5/11] Building CXX object extensions/build/nemochonk/build/CMakeFiles/gufo_nemochonk_gpu.dir/app/gufo/extensions/nemochonk/src/gpu_allocators.cpp.o
+[6/11] Building CXX object extensions/build/nemochonk/build/CMakeFiles/gufo_nemochonk_gpu.dir/app/gufo/extensions/nemochonk/src/forward.cpp.o
+[7/11] Building CXX object extensions/build/nemochonk/build/CMakeFiles/gufo_nemochonk_gpu.dir/app/gufo/extensions/nemochonk/src/mtp.cpp.o
+[8/11] Building CXX object extensions/build/nemochonk/build/CMakeFiles/gufo_nemochonk_gpu.dir/app/gufo/extensions/nemochonk/src/vision.cpp.o
+[9/11] Building CXX object extensions/build/nemochonk/build/CMakeFiles/gufo_nemochonk_gpu.dir/app/gufo/extensions/nemochonk/src/runner.cpp.o
+/app/gufo/extensions/nemochonk/src/runner.cpp: In member function ‘virtual gufo::ext::TextRunnerDescriptor nemochonk::{anonymous}::NemoRunner::Descriptor() const’:
+/app/gufo/extensions/nemochonk/src/runner.cpp:487:5: warning: missing initializer for member ‘gufo::ext::TextRunnerDescriptor::sampling_defaults’ [-Wmissing-field-initializers]
+  487 |     };
+      |     ^
+/app/gufo/extensions/nemochonk/src/runner.cpp: In member function ‘virtual gufo::ext::TextRunnerResourceClaim nemochonk::{anonymous}::NemoRunner::ResourceClaim() const’:
+/app/gufo/extensions/nemochonk/src/runner.cpp:502:5: warning: missing initializer for member ‘gufo::ext::TextRunnerResourceClaim::state_capacity_bytes’ [-Wmissing-field-initializers]
+  502 |     };
+      |     ^
+/app/gufo/extensions/nemochonk/src/runner.cpp:502:5: warning: missing initializer for member ‘gufo::ext::TextRunnerResourceClaim::prompt_state_bytes_per_token’ [-Wmissing-field-initializers]
+/app/gufo/extensions/nemochonk/src/runner.cpp:502:5: warning: missing initializer for member ‘gufo::ext::TextRunnerResourceClaim::prompt_admission_budget_bytes’ [-Wmissing-field-initializers]
+/app/gufo/extensions/nemochonk/src/runner.cpp:502:5: warning: missing initializer for member ‘gufo::ext::TextRunnerResourceClaim::prompt_admission_available_bytes’ [-Wmissing-field-initializers]
+/app/gufo/extensions/nemochonk/src/runner.cpp:502:5: warning: missing initializer for member ‘gufo::ext::TextRunnerResourceClaim::demand_mapped_state_bytes’ [-Wmissing-field-initializers]
+[10/11] Linking HIP static library extensions/build/nemochonk/build/libgufo_nemochonk_gpu.a
+[11/11] Linking HIP executable gufo

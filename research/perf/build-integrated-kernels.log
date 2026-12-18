@@ -1,0 +1,62 @@
+/app/gufo/extensions/nemochonk/src/device_kernels.cu:2099:45: warning: ignoring return value of type 'hipError_t' declared with 'nodiscard' attribute [-Wunused-value]
+ 2099 |   for (auto& e : g_profile[ordinal].events) RT(EventDestroy)(e.event);
+      |                                             ^~~~~~~~~~~~~~~~~~~~~~~~~
+/app/gufo/extensions/nemochonk/src/device_kernels.cu:10:15: note: expanded from macro 'RT'
+   10 | #define RT(x) hip##x
+      |               ^
+<scratch space>:208:1: note: expanded from here
+  208 | hipEventDestroy
+      | ^
+/app/gufo/extensions/nemochonk/src/device_kernels.cu:2132:30: warning: ignoring return value of type 'hipError_t' declared with 'nodiscard' attribute [-Wunused-value]
+ 2132 |       for (auto& e : events) RT(EventDestroy)(e.event);
+      |                              ^~~~~~~~~~~~~~~~~~~~~~~~~
+/app/gufo/extensions/nemochonk/src/device_kernels.cu:10:15: note: expanded from macro 'RT'
+   10 | #define RT(x) hip##x
+      |               ^
+<scratch space>:223:1: note: expanded from here
+  223 | hipEventDestroy
+      | ^
+/app/gufo/extensions/nemochonk/src/device_kernels.cu:2139:26: warning: ignoring return value of type 'hipError_t' declared with 'nodiscard' attribute [-Wunused-value]
+ 2139 |   for (auto& e : events) RT(EventDestroy)(e.event);
+      |                          ^~~~~~~~~~~~~~~~~~~~~~~~~
+/app/gufo/extensions/nemochonk/src/device_kernels.cu:10:15: note: expanded from macro 'RT'
+   10 | #define RT(x) hip##x
+      |               ^
+<scratch space>:224:1: note: expanded from here
+  224 | hipEventDestroy
+      | ^
+3 warnings generated when compiling for gfx1151.
+/app/gufo/extensions/nemochonk/src/device_kernels.cu:2099:45: warning: ignoring return value of type 'hipError_t' declared with 'nodiscard' attribute [-Wunused-value]
+ 2099 |   for (auto& e : g_profile[ordinal].events) RT(EventDestroy)(e.event);
+      |                                             ^~~~~~~~~~~~~~~~~~~~~~~~~
+/app/gufo/extensions/nemochonk/src/device_kernels.cu:10:15: note: expanded from macro 'RT'
+   10 | #define RT(x) hip##x
+      |               ^
+<scratch space>:207:1: note: expanded from here
+  207 | hipEventDestroy
+      | ^
+/app/gufo/extensions/nemochonk/src/device_kernels.cu:2132:30: warning: ignoring return value of type 'hipError_t' declared with 'nodiscard' attribute [-Wunused-value]
+ 2132 |       for (auto& e : events) RT(EventDestroy)(e.event);
+      |                              ^~~~~~~~~~~~~~~~~~~~~~~~~
+/app/gufo/extensions/nemochonk/src/device_kernels.cu:10:15: note: expanded from macro 'RT'
+   10 | #define RT(x) hip##x
+      |               ^
+<scratch space>:222:1: note: expanded from here
+  222 | hipEventDestroy
+      | ^
+/app/gufo/extensions/nemochonk/src/device_kernels.cu:2139:26: warning: ignoring return value of type 'hipError_t' declared with 'nodiscard' attribute [-Wunused-value]
+ 2139 |   for (auto& e : events) RT(EventDestroy)(e.event);
+      |                          ^~~~~~~~~~~~~~~~~~~~~~~~~
+/app/gufo/extensions/nemochonk/src/device_kernels.cu:10:15: note: expanded from macro 'RT'
+   10 | #define RT(x) hip##x
+      |               ^
+<scratch space>:223:1: note: expanded from here
+  223 | hipEventDestroy
+      | ^
+3 warnings generated when compiling for host.
+/app/gufo/extensions/nemochonk/src/grouped_moe_kernels.cu(95): warning #177-D: function "<unnamed>::e8m0" was declared but never referenced
+  __attribute__((device)) float e8m0(std::uint8_t e) {
+                                ^
+
+Remark: The warnings can be suppressed with "-diag-suppress <warning-number>"
+

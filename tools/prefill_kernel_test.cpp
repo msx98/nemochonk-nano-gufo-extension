@@ -306,6 +306,76 @@ void TestGemvTransposed(int rows, int cols, bool scales) {
             << " ws_bytes=" << ws_bytes << " max_abs=" << diff << " tol=" << tol << "\n";
 }
 
+void TestGemvTransposedBatch(int rows, int cols, int batch, bool scales) {
+  std::mt19937 rng(5432 + rows * 7 + cols * 3 + batch + int(scales));
+  std::uniform_real_distribution<float> dist(-1.f, 1.f);
+  std::vector<std::uint16_t> weight(std::size_t(rows) * cols);
+  for (auto& value : weight) value = Bf16Bits(dist(rng) * 0.25f);
+  std::vector<float> scale;
+  if (scales) {
+    scale.resize(std::size_t(rows) * (cols / 32));
+    for (std::size_t i = 0; i < scale.size(); ++i)
+      scale[i] = std::ldexp(1.f, int(i % 5) - 2);
+  }
+  std::vector<float> x(std::size_t(batch) * cols);
+  for (auto& value : x) value = dist(rng);
+  std::vector<std::uint16_t> wt(weight.size());
+  for (int r = 0; r < rows; ++r)
+    for (int c = 0; c < cols; ++c) wt[std::size_t(c) * rows + r] = weight[std::size_t(r) * cols + c];
+  std::vector<float> st;
+  if (scales) {
+    st.resize(scale.size());
+    const int gc = cols / 32;
+    for (int r = 0; r < rows; ++r)
+      for (int c = 0; c < gc; ++c) st[std::size_t(c) * rows + r] = scale[std::size_t(r) * gc + c];
+  }
+  DeviceBuffer dw(weight.size() * 2), dwt(wt.size() * 2);
+  DeviceBuffer ds(scales ? scale.size() * 4 : 4), dst(scales ? st.size() * 4 : 4);
+  DeviceBuffer dx(x.size() * 4), dq(x.size() * 4);
+  DeviceBuffer dyrm(std::size_t(batch) * rows * 4), dytn(std::size_t(batch) * rows * 4);
+  DeviceBuffer dys(std::size_t(batch) * rows * 4);
+  dw.Upload(weight.data(), weight.size() * 2);
+  dwt.Upload(wt.data(), wt.size() * 2);
+  dx.Upload(x.data(), x.size() * 4);
+  void* input = dx.ptr;
+  if (scales) {
+    ds.Upload(scale.data(), scale.size() * 4);
+    dst.Upload(st.data(), st.size() * 4);
+    Run(Op::kQuantRound, {dx.ptr, dq.ptr}, {std::int64_t(batch) * cols, 32}, {0.f});
+    Run(Op::kPrepackMxfp8, {dw.ptr, ds.ptr}, {rows, cols});
+    Run(Op::kPrepackMxfp8Tn, {dwt.ptr, dst.ptr}, {rows, cols});
+    input = dq.ptr;
+  }
+  Run(Op::kGemvBatch, {dw.ptr, input, dyrm.ptr, nullptr},
+      {rows, cols, batch});
+  const std::size_t ws_bytes =
+      nemochonk::gpu::GemvTransposedBatchWorkspaceBytes(rows, batch);
+  DeviceBuffer dws(std::max<std::size_t>(4, ws_bytes));
+  Run(Op::kGemvTnBatch, {dwt.ptr, input, dytn.ptr, dws.ptr}, {rows, cols, batch});
+  for (int b = 0; b < batch; ++b) {
+    auto* xb = static_cast<float*>(input) + std::size_t(b) * cols;
+    Run(Op::kGemv, {dw.ptr, xb, static_cast<float*>(dys.ptr) + std::size_t(b) * rows, nullptr},
+        {rows, cols});
+  }
+  std::vector<float> rm(std::size_t(batch) * rows), tn(rm.size()), single(rm.size());
+  dyrm.Download(rm.data(), rm.size() * 4);
+  dytn.Download(tn.data(), tn.size() * 4);
+  dys.Download(single.data(), single.size() * 4);
+  float max_ref = 0.f;
+  for (float v : single) max_ref = std::max(max_ref, std::fabs(v));
+  const float tol = 2e-3f * std::max(1.f, max_ref);
+  const float diff_rm = MaxDiff(rm, single);
+  const float diff_tn = MaxDiff(tn, single);
+  if (diff_rm > tol || diff_tn > tol)
+    throw std::runtime_error("gemv_tn_batch mismatch rows=" + std::to_string(rows) +
+                             " cols=" + std::to_string(cols) + " batch=" +
+                             std::to_string(batch) + " rm=" + std::to_string(diff_rm) +
+                             " tn=" + std::to_string(diff_tn) + " tol=" + std::to_string(tol));
+  std::cout << "PASS gemv_tn_batch rows=" << rows << " cols=" << cols << " batch=" << batch
+            << " scales=" << scales << " rm_abs=" << diff_rm << " tn_abs=" << diff_tn
+            << " tol=" << tol << "\n";
+}
+
 void TestWide() {
   constexpr int B = 3, S = 3, W = 40;
   std::mt19937 rng(99);
@@ -552,6 +622,11 @@ int main() {
     TestGemvTransposed(4096, 3072, true);
     TestGemvTransposed(16384, 256, true);
     TestGemvTransposed(131072, 32, false);
+    TestGemvTransposedBatch(128, 3072, 4, false);
+    TestGemvTransposedBatch(128, 3072, 4, true);
+    TestGemvTransposedBatch(768, 3072, 3, true);
+    TestGemvTransposedBatch(16384, 256, 2, true);
+    TestGemvTransposedBatch(131072, 32, 5, false);
     TestWide();
     TestReadNorm();
     TestRoute();
