@@ -11,6 +11,19 @@
 #define RT(x) cuda##x
 #endif
 
+
+#include <cstdlib>
+#if defined(__HIPCC__)
+#include <rocwmma/rocwmma.hpp>
+namespace vwm = rocwmma;
+using VBf16 = rocwmma::bfloat16_t;
+#else
+#include <cuda_bf16.h>
+#include <mma.h>
+namespace vwm = nvcuda::wmma;
+using VBf16 = __nv_bfloat16;
+#endif
+
 namespace {
 __device__ inline float Bf16ToFloat(std::uint16_t h) {
   union { std::uint32_t u; float f; } v;
@@ -70,6 +83,262 @@ __global__ void gemm_bf16_kernel(const float* a, const std::uint16_t* w, float* 
       if (col < n) c[static_cast<std::size_t>(row) * n + col] = acc[r][s];
     }
   }
+}
+
+
+__device__ __forceinline__ float VisionShuffleDown(float x,int delta) {
+#if defined(__HIPCC__)
+  return __shfl_down(x,delta,32);
+#else
+  return __shfl_down_sync(0xffffffffu,x,delta,32);
+#endif
+}
+__device__ __forceinline__ float VisionShuffle(float x) {
+#if defined(__HIPCC__)
+  return __shfl(x,0,32);
+#else
+  return __shfl_sync(0xffffffffu,x,0,32);
+#endif
+}
+
+__device__ __forceinline__ std::uint16_t ToBf16(float x) {
+  std::uint32_t u = __float_as_uint(x);
+  u += 0x7fffu + ((u >> 16) & 1u);
+  return std::uint16_t(u >> 16);
+}
+
+// Matrix cores with FP32 accumulation. Pack activations into shared BF16
+// tiles rather than allocating another full-image activation buffer.
+__global__ void gemm_wmma_kernel(const float* a, const std::uint16_t* w, float* c,
+                                 int m, int n, int k) {
+  constexpr int T = 64, KB = 64, KS = 72;
+  __shared__ alignas(16) std::uint16_t sa[T][KS], sb[T][KS];
+  __shared__ alignas(16) float sc[T][T];
+  const int tid = threadIdx.x, wave = tid / 32;
+  const int mr = (wave / 4) * 16, nc = (wave % 4) * 16;
+  const int m0 = blockIdx.y * T, n0 = blockIdx.x * T;
+  vwm::fragment<vwm::accumulator,16,16,16,float> acc0, acc1;
+  vwm::fill_fragment(acc0, 0.f);
+  vwm::fill_fragment(acc1, 0.f);
+  for (int k0=0; k0<k; k0+=KB) {
+    for (int i=tid;i<T*KB;i+=blockDim.x) {
+      const int row=i/KB, col=i%KB;
+      sa[row][col] = m0+row<m && k0+col<k ?
+          ToBf16(a[std::size_t(m0+row)*k+k0+col]) : 0;
+      sb[row][col] = n0+row<n && k0+col<k ?
+          w[std::size_t(n0+row)*k+k0+col] : 0;
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int kk=0; kk<KB; kk+=16) {
+      vwm::fragment<vwm::matrix_a,16,16,16,VBf16,vwm::row_major> fa0,fa1;
+      vwm::fragment<vwm::matrix_b,16,16,16,VBf16,vwm::col_major> fb;
+      vwm::load_matrix_sync(fa0,reinterpret_cast<VBf16*>(&sa[mr][kk]),KS);
+      vwm::load_matrix_sync(fa1,reinterpret_cast<VBf16*>(&sa[mr+32][kk]),KS);
+      vwm::load_matrix_sync(fb,reinterpret_cast<VBf16*>(&sb[nc][kk]),KS);
+      vwm::mma_sync(acc0,fa0,fb,acc0);
+      vwm::mma_sync(acc1,fa1,fb,acc1);
+    }
+    __syncthreads();
+  }
+  vwm::store_matrix_sync(&sc[mr][nc],acc0,T,vwm::mem_row_major);
+  vwm::store_matrix_sync(&sc[mr+32][nc],acc1,T,vwm::mem_row_major);
+  __syncthreads();
+  for (int i=tid;i<T*T;i+=blockDim.x) {
+    int row=i/T,col=i%T;
+    if(m0+row<m && n0+col<n) c[std::size_t(m0+row)*n+n0+col]=sc[row][col];
+  }
+}
+
+// Flash-style noncausal attention: a 32-query x 64-key tile (ROCm), with
+// matrix-core QK and PV, stable FP32 online softmax, and no N^2 allocation.
+#if defined(__HIPCC__)
+__global__ void attention_wmma_kernel(const float* q, const float* k, const float* v,
+                                      float* out, int tokens, int heads) {
+  constexpr int Q=32, K=64, D=128;
+  __shared__ alignas(16) std::uint16_t sq[Q][D], skv[K*D], sp[Q][K];
+  // The QK score tile and PV result tile have disjoint lifetimes.
+  __shared__ alignas(16) float scratch[Q*D], so[Q][D];
+  __shared__ float mx[Q], sum[Q], alpha[Q];
+  const int tid=threadIdx.x, wave=tid/32, lane=tid%32;
+  const int qb=blockIdx.x*Q, head=blockIdx.y, hidden=heads*D;
+  for(int i=tid;i<Q*D;i+=blockDim.x) {
+    int row=i/D,col=i%D;
+    sq[row][col]=qb+row<tokens ?
+        ToBf16(q[std::size_t(qb+row)*hidden+head*D+col]) : 0;
+    so[row][col]=0.f;
+  }
+  if(tid<Q){mx[tid]=-INFINITY;sum[tid]=0.f;}
+  __syncthreads();
+  for(int kb=0;kb<tokens;kb+=K) {
+    for(int i=tid;i<K*D;i+=blockDim.x) {
+      int row=i/D,col=i%D;
+      skv[i]=kb+row<tokens ? ToBf16(k[std::size_t(kb+row)*hidden+head*D+col]) : 0;
+    }
+    __syncthreads();
+    {
+      const int qr=(wave/4)*16, kc=(wave%4)*16;
+      vwm::fragment<vwm::accumulator,16,16,16,float> s;
+      vwm::fill_fragment(s,0.f);
+      #pragma unroll
+      for(int d=0;d<D;d+=16) {
+        vwm::fragment<vwm::matrix_a,16,16,16,VBf16,vwm::row_major> fq;
+        vwm::fragment<vwm::matrix_b,16,16,16,VBf16,vwm::col_major> fk;
+        vwm::load_matrix_sync(fq,reinterpret_cast<VBf16*>(&sq[qr][d]),D);
+        vwm::load_matrix_sync(fk,reinterpret_cast<VBf16*>(&skv[kc*D+d]),D);
+        vwm::mma_sync(s,fq,fk,s);
+      }
+      vwm::store_matrix_sync(&scratch[qr*K+kc],s,K,vwm::mem_row_major);
+    }
+    __syncthreads();
+    // Each wave handles four rows. All lanes participate in reduction.
+    #pragma unroll
+    for(int t=0;t<4;++t) {
+      const int row=wave*4+t;
+      const float scale=0.08838834764831845f;
+      float s0=kb+lane<tokens ? scratch[row*K+lane]*scale : -INFINITY;
+      float s1=kb+lane+32<tokens ? scratch[row*K+lane+32]*scale : -INFINITY;
+      float maximum=fmaxf(s0,s1);
+      #pragma unroll
+      for(int delta=16;delta>0;delta/=2)
+        maximum=fmaxf(maximum,VisionShuffleDown(maximum,delta));
+      maximum=VisionShuffle(maximum);
+      const float next=fmaxf(mx[row],maximum);
+      const float rescale=expf(mx[row]-next);
+      const float p0=expf(s0-next), p1=expf(s1-next);
+      sp[row][lane]=ToBf16(p0);sp[row][lane+32]=ToBf16(p1);
+      float total=p0+p1;
+      #pragma unroll
+      for(int delta=16;delta>0;delta/=2) total+=VisionShuffleDown(total,delta);
+      if(lane==0){alpha[row]=rescale;sum[row]=sum[row]*rescale+total;mx[row]=next;}
+    }
+    // Reuse K's storage as column-major V; QK is finished.
+    for(int i=tid;i<K*D;i+=blockDim.x) {
+      int row=i/D,col=i%D;
+      skv[col*K+row]=kb+row<tokens ? ToBf16(v[std::size_t(kb+row)*hidden+head*D+col]) : 0;
+    }
+    __syncthreads();
+    vwm::fragment<vwm::accumulator,16,16,16,float> pv0,pv1;
+    vwm::fill_fragment(pv0,0.f);
+    vwm::fill_fragment(pv1,0.f);
+    #pragma unroll
+    for(int kk=0;kk<K;kk+=16) {
+      vwm::fragment<vwm::matrix_a,16,16,16,VBf16,vwm::row_major> fp0,fp1;
+      vwm::fragment<vwm::matrix_b,16,16,16,VBf16,vwm::col_major> fv;
+      vwm::load_matrix_sync(fp0,reinterpret_cast<VBf16*>(&sp[0][kk]),K);
+      vwm::load_matrix_sync(fp1,reinterpret_cast<VBf16*>(&sp[16][kk]),K);
+      vwm::load_matrix_sync(fv,reinterpret_cast<VBf16*>(&skv[wave*16*K+kk]),K);
+      vwm::mma_sync(pv0,fp0,fv,pv0);
+      vwm::mma_sync(pv1,fp1,fv,pv1);
+    }
+    vwm::store_matrix_sync(&scratch[wave*16],pv0,D,vwm::mem_row_major);
+    vwm::store_matrix_sync(&scratch[16*D+wave*16],pv1,D,vwm::mem_row_major);
+    __syncthreads();
+    for(int i=tid;i<Q*D;i+=blockDim.x) {
+      int row=i/D,col=i%D;
+      so[row][col]=fmaf(alpha[row],so[row][col],scratch[row*D+col]);
+    }
+    __syncthreads();
+  }
+  for(int i=tid;i<Q*D;i+=blockDim.x) {
+    int row=i/D,col=i%D;
+    if(qb+row<tokens) out[std::size_t(qb+row)*hidden+head*D+col]=so[row][col]/sum[row];
+  }
+}
+
+#else
+__global__ void attention_wmma_kernel(const float* q, const float* k, const float* v,
+                                      float* out, int tokens, int heads) {
+  constexpr int Q=16, K=64, D=128;
+  __shared__ alignas(16) std::uint16_t sq[Q][D], skv[K*D], sp[Q][K];
+  __shared__ alignas(16) float scores[Q][K], partial[Q][D], so[Q][D];
+  __shared__ float mx[Q], sum[Q], alpha[Q];
+  const int tid=threadIdx.x, wave=tid/32, lane=tid%32;
+  const int qb=blockIdx.x*Q, head=blockIdx.y, hidden=heads*D;
+  for(int i=tid;i<Q*D;i+=blockDim.x) {
+    int row=i/D,col=i%D;
+    sq[row][col]=qb+row<tokens ?
+        ToBf16(q[std::size_t(qb+row)*hidden+head*D+col]) : 0;
+    so[row][col]=0.f;
+  }
+  if(tid<Q){mx[tid]=-INFINITY;sum[tid]=0.f;}
+  __syncthreads();
+  for(int kb=0;kb<tokens;kb+=K) {
+    for(int i=tid;i<K*D;i+=blockDim.x) {
+      int row=i/D,col=i%D;
+      skv[i]=kb+row<tokens ? ToBf16(k[std::size_t(kb+row)*hidden+head*D+col]) : 0;
+    }
+    __syncthreads();
+    if(wave<4) {
+      vwm::fragment<vwm::accumulator,16,16,16,float> s;
+      vwm::fill_fragment(s,0.f);
+      #pragma unroll
+      for(int d=0;d<D;d+=16) {
+        vwm::fragment<vwm::matrix_a,16,16,16,VBf16,vwm::row_major> fq;
+        vwm::fragment<vwm::matrix_b,16,16,16,VBf16,vwm::col_major> fk;
+        vwm::load_matrix_sync(fq,reinterpret_cast<VBf16*>(&sq[0][d]),D);
+        vwm::load_matrix_sync(fk,reinterpret_cast<VBf16*>(&skv[wave*16*D+d]),D);
+        vwm::mma_sync(s,fq,fk,s);
+      }
+      vwm::store_matrix_sync(&scores[0][wave*16],s,K,vwm::mem_row_major);
+    }
+    __syncthreads();
+    // Each wave handles two rows. All lanes participate in reduction.
+    #pragma unroll
+    for(int t=0;t<2;++t) {
+      const int row=wave*2+t;
+      const float scale=0.08838834764831845f;
+      float s0=kb+lane<tokens ? scores[row][lane]*scale : -INFINITY;
+      float s1=kb+lane+32<tokens ? scores[row][lane+32]*scale : -INFINITY;
+      float maximum=fmaxf(s0,s1);
+      #pragma unroll
+      for(int delta=16;delta>0;delta/=2)
+        maximum=fmaxf(maximum,VisionShuffleDown(maximum,delta));
+      maximum=VisionShuffle(maximum);
+      const float next=fmaxf(mx[row],maximum);
+      const float rescale=expf(mx[row]-next);
+      const float p0=expf(s0-next), p1=expf(s1-next);
+      sp[row][lane]=ToBf16(p0);sp[row][lane+32]=ToBf16(p1);
+      float total=p0+p1;
+      #pragma unroll
+      for(int delta=16;delta>0;delta/=2) total+=VisionShuffleDown(total,delta);
+      if(lane==0){alpha[row]=rescale;sum[row]=sum[row]*rescale+total;mx[row]=next;}
+    }
+    // Reuse K's storage as column-major V; QK is finished.
+    for(int i=tid;i<K*D;i+=blockDim.x) {
+      int row=i/D,col=i%D;
+      skv[col*K+row]=kb+row<tokens ? ToBf16(v[std::size_t(kb+row)*hidden+head*D+col]) : 0;
+    }
+    __syncthreads();
+    vwm::fragment<vwm::accumulator,16,16,16,float> pv;
+    vwm::fill_fragment(pv,0.f);
+    #pragma unroll
+    for(int kk=0;kk<K;kk+=16) {
+      vwm::fragment<vwm::matrix_a,16,16,16,VBf16,vwm::row_major> fp;
+      vwm::fragment<vwm::matrix_b,16,16,16,VBf16,vwm::col_major> fv;
+      vwm::load_matrix_sync(fp,reinterpret_cast<VBf16*>(&sp[0][kk]),K);
+      vwm::load_matrix_sync(fv,reinterpret_cast<VBf16*>(&skv[wave*16*K+kk]),K);
+      vwm::mma_sync(pv,fp,fv,pv);
+    }
+    vwm::store_matrix_sync(&partial[0][wave*16],pv,D,vwm::mem_row_major);
+    __syncthreads();
+    for(int i=tid;i<Q*D;i+=blockDim.x) {
+      int row=i/D,col=i%D;
+      so[row][col]=fmaf(alpha[row],so[row][col],partial[row][col]);
+    }
+    __syncthreads();
+  }
+  for(int i=tid;i<Q*D;i+=blockDim.x) {
+    int row=i/D,col=i%D;
+    if(qb+row<tokens) out[std::size_t(qb+row)*hidden+head*D+col]=so[row][col]/sum[row];
+  }
+}
+
+#endif
+
+bool ReferenceVision() {
+  static const bool enabled = [] { const char* v=std::getenv("NEMOCHONK_VISION_REFERENCE"); return v && *v=='1'; }();
+  return enabled;
 }
 
 __global__ void rmsnorm_kernel(const float* x, float* y, const std::uint16_t* weight,
@@ -280,6 +549,11 @@ extern "C" int nv_gemm(int ordinal, const void* a, const void* w, void* c,
                        int m, int n, int k) {
   auto rc = RT(SetDevice)(ordinal);
   if (rc != RT(Success)) return static_cast<int>(rc);
+  if (!ReferenceVision()) {
+    dim3 grid((n+63)/64,(m+63)/64);
+    gemm_wmma_kernel<<<grid,256>>>(static_cast<const float*>(a),static_cast<const std::uint16_t*>(w),static_cast<float*>(c),m,n,k);
+    return static_cast<int>(RT(GetLastError)());
+  }
   dim3 grid((n + kBn - 1) / kBn, (m + kBm - 1) / kBm);
   gemm_bf16_kernel<<<grid, 256>>>(static_cast<const float*>(a),
                                   static_cast<const std::uint16_t*>(w),
@@ -319,6 +593,13 @@ extern "C" int nv_attention(int ordinal, const void* q, const void* k, const voi
   auto rc = RT(SetDevice)(ordinal);
   if (rc != RT(Success)) return static_cast<int>(rc);
   dim3 grid((tokens + 15) / 16, heads);
+  if (!ReferenceVision() && head_dim==128) {
+#if defined(__HIPCC__)
+    grid.x=(tokens+31)/32;
+#endif
+    attention_wmma_kernel<<<grid,256>>>(static_cast<const float*>(q),static_cast<const float*>(k),static_cast<const float*>(v),static_cast<float*>(out),tokens,heads);
+    return static_cast<int>(RT(GetLastError)());
+  }
   attention_kernel<<<grid, 256>>>(static_cast<const float*>(q), static_cast<const float*>(k),
                                   static_cast<const float*>(v), static_cast<float*>(out),
                                   tokens, heads, head_dim);

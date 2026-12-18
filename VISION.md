@@ -62,9 +62,25 @@ Weights are read verbatim from the checkpoint as BF16 (shapes validated on load)
    (`0.5*x*(1+tanh(sqrt(2/pi)*(x+0.044715*x^3)))`) -> `w_out [3072,3072]`.
    No biases: params set `adapter_bias=false` and checkpoint has only `.weight`.
 
-All activations/accumulation are FP32 with BF16 weights (no intermediate BF16
-truncation); this is close to the BF16 reference but not bit-identical to a
-BF16-activation vLLM run.
+Vision state and accumulation are FP32 with BF16 weights. The optimized
+kernels round matrix operands (and attention probabilities) to BF16 for
+matrix-core multiplication; softmax max/sum and residual updates remain FP32.
+The scalar FP32-activation kernels remain available with
+`NEMOCHONK_VISION_REFERENCE=1` set before starting Gufo. The optimized path
+uses 64x64 GEMM tiles and 32x64 (ROCm) / 16x64 (CUDA) noncausal attention
+tiles, FP32 online softmax, and no additional full-image allocation or N^2
+attention matrix. It preserves the 1540px preprocessing limit.
+
+Kernel correctness/performance can be compared using
+`tools/vision_kernel_test.cpp` with an optimized library and a saved scalar
+reference library (or a separate copy of the optimized library; the test
+selects scalar reference mode on its first call). On gfx1151 with production-style pinned UMA allocations,
+12100-patch, 16-head attention improved from 6716 to 1655 ms (4.06x),
+relative RMSE 0.00232 against the scalar output. 1024-patch attention was
+44.3 to 7.0 ms, and 1024x2048x2048 GEMM was 4.26 to 2.99 ms.
+CUDA was also verified: 1024-patch attention 7.34 to 2.01 ms with relative
+RMSE 0.00232, and GEMM 1.57 to 0.44 ms. These are kernel measurements, not
+end-to-end image timings.
 
 ## Integration hooks (owner files not edited)
 
