@@ -1,0 +1,37 @@
+{
+  "schema": 1,
+  "name": "nemochonk",
+  "version": "0.1.0",
+  "api_version": ">= 0.3.0",
+  "entry": "nemochonk_register",
+  "registration_target": "gufo_nemochonk",
+  "depends": [],
+  "platforms": [
+    "linux"
+  ],
+  "providers": [
+    {
+      "id": "nemochonk-nano",
+      "capability": "text_generation",
+      "keys": [
+        "safetensors:nemochonk_nano"
+      ],
+      "model_ids": [
+        "nemochonk-nano"
+      ],
+      "target": "gufo_nemochonk_gpu",
+      "entry": "nemochonk_provider_register"
+    }
+  ],
+  "options": [],
+  "targets": {
+    "gufo_nemochonk": {
+      "requires": []
+    },
+    "gufo_nemochonk_gpu": {
+      "requires": [
+        "hip"
+      ]
+    }
+  }
+}

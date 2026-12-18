@@ -1,0 +1,248 @@
+#include "residency.hpp"
+
+#include <algorithm>
+#include <charconv>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <limits>
+#include <map>
+#include <stdexcept>
+#include <utility>
+
+namespace nemochonk {
+namespace {
+constexpr std::uint64_t kAlignment = 256;
+void Require(bool condition, std::string message) {
+  if (!condition) throw std::runtime_error("NemoChonk residency: " + message);
+}
+std::uint64_t Align(std::uint64_t bytes) {
+  Require(bytes <= std::numeric_limits<std::uint64_t>::max() - kAlignment,
+          "arena size overflow");
+  return (bytes + kAlignment - 1) & ~(kAlignment - 1);
+}
+bool Vision(std::string_view name) {
+  return name.starts_with("vision_") || name.starts_with("patch_merger.") ||
+         name.starts_with("pre_mm_") || name.starts_with("mm_embeddings.");
+}
+}  // namespace
+PlacementPlan PlanResident(const Checkpoint& checkpoint, PlacementOptions options) {
+  const auto& c = checkpoint.config();
+  const auto n = c.blocks.size();
+  // [0,n): decoder blocks, then input, output, vision, and MTP.
+  std::vector<ArenaPlacement> group(n + 4);
+  std::vector<std::size_t> block_of(c.sublayers, n);
+  for (std::size_t b = 0; b < n; ++b) {
+    group[b].name = "block-" + std::to_string(b);
+    const auto& block = c.blocks[b];
+    block_of[block.mixer_index] = b;
+    if (block.ffn != Ffn::kNone) block_of[block.ffn_index] = b;
+  }
+  group[n].name = "input";
+  group[n+1].name = "output";
+  group[n+2].name = "vision";
+  group[n+3].name = "mtp";
+  std::vector<std::pair<std::string, const TensorView*>> ordered;
+  ordered.reserve(checkpoint.tensors().size());
+  for (const auto& [name, t] : checkpoint.tensors()) ordered.emplace_back(name, &t);
+  // Disk-order loading keeps reads sequential within each arena.
+  std::ranges::sort(ordered, [](const auto& a, const auto& b) {
+    return std::pair{a.second->shard, a.second->offset} <
+           std::pair{b.second->shard, b.second->offset};
+  });
+  std::size_t count = 0;
+  for (const auto& [name, t] : ordered) {
+    std::size_t i;
+    if (name.starts_with("layers.")) {
+      const auto start = std::string_view(name).substr(7);
+      const auto dot = start.find('.');
+      std::size_t sublayer{};
+      Require(dot != std::string_view::npos, "malformed layer tensor " + name);
+      const auto [end, error] = std::from_chars(start.data(), start.data() + dot, sublayer);
+      Require(error == std::errc{} && end == start.data() + dot &&
+              sublayer < block_of.size() && block_of[sublayer] < n,
+              "unexpected layer tensor " + name);
+      i = block_of[sublayer];
+    } else if (name.starts_with("mtp_")) {
+      if (!options.mtp) continue;
+      i = n + 3;
+    } else if (Vision(name)) {
+      if (!options.vision) continue;
+      i = n + 2;
+    } else if (name == "tok_embeddings.weight") {
+      i = n;
+    } else if (name == "output.weight" || name == "norm.weight" ||
+               name == "wide_residual_readout.read_logit") {
+      i = n + 1;
+    } else {
+      throw std::runtime_error("NemoChonk residency: unclassified tensor " + name);
+    }
+    auto& g = group[i];
+    const auto offset = Align(g.bytes);
+    Require(t->size_bytes <= std::numeric_limits<std::uint64_t>::max() - offset,
+            "arena overflow");
+    g.tensors.push_back({name, offset});
+    g.bytes = offset + t->size_bytes;
+    ++count;
+  }
+  std::uint64_t total = 0;
+  for (auto& g : group) {
+    g.bytes = Align(g.bytes);
+    total += g.bytes;
+  }
+  // Prefer a contiguous suffix to avoid per-layer GPU transfers. Output
+  // goes with the last decoder block. MTP follows the output when capacity
+  // permits; otherwise it remains resident on ROCm. Try every boundary.
+  std::size_t chosen = 0;
+  bool chosen_mtp_cuda = false;
+  std::uint64_t chosen_cuda = 0;
+  bool found = false;
+  std::uint64_t suffix = 0;
+  for (std::size_t blocks = 0; blocks <= n; ++blocks) {
+    if (blocks > 0) suffix += group[n - blocks].bytes;
+    const auto trunk = suffix + (blocks ? group[n+1].bytes : 0);
+    for (bool mtp_cuda : {false, true}) {
+      if (mtp_cuda && (blocks == 0 || group[n+3].bytes == 0)) continue;
+      const auto cuda = trunk + (mtp_cuda ? group[n+3].bytes : 0);
+      if (cuda <= options.cuda_bytes && total - cuda <= options.rocm_bytes) {
+        if (!found || blocks > chosen || (blocks == chosen && mtp_cuda)) {
+          chosen = blocks;
+          chosen_mtp_cuda = mtp_cuda;
+          chosen_cuda = cuda;
+          found = true;
+        }
+      }
+    }
+  }
+  Require(found, "no complete whole-block placement fits the two weight budgets");
+  PlacementPlan result;
+  result.cuda_suffix_blocks = chosen;
+  result.cuda_bytes = chosen_cuda;
+  result.rocm_bytes = total - chosen_cuda;
+  result.tensor_count = count;
+  result.vision = options.vision;
+  result.mtp = options.mtp;
+  for (std::size_t i = 0; i < group.size(); ++i) {
+    if (!group[i].bytes) continue;
+    group[i].device = ((i < n && i >= n - chosen) ||
+                      (i == n+1 && chosen > 0) ||
+                      (i == n+3 && chosen_mtp_cuda))
+        ? Device::kCuda : Device::kRocm;
+    result.arenas.push_back(std::move(group[i]));
+  }
+  return result;
+}
+ResidentWeights::ResidentWeights(const Checkpoint& checkpoint, const PlacementPlan& plan,
+                                 const DeviceAllocator& rocm, const DeviceAllocator& cuda,
+                                 std::size_t staging_bytes) {
+  Require(staging_bytes > 0, "staging buffer must be nonzero");
+  auto ops = [&](Device device) -> const DeviceAllocator& {
+    return device == Device::kRocm ? rocm : cuda;
+  };
+  allocations_.reserve(plan.arenas.size());
+  // Validate the manifest before allocating device memory.
+  std::unordered_map<std::string, bool> seen;
+  std::uint64_t rocm_total = 0, cuda_total = 0;
+  for (const auto& arena : plan.arenas) {
+    std::uint64_t end = 0;
+    for (const auto& entry : arena.tensors) {
+      const auto& tensor = checkpoint.At(entry.name);
+      Require(entry.offset >= end && entry.offset % kAlignment == 0 &&
+              entry.offset <= arena.bytes && tensor.size_bytes <= arena.bytes - entry.offset,
+              "overlapping/out-of-range tensor " + entry.name);
+      end = entry.offset + tensor.size_bytes;
+      Require(seen.emplace(entry.name, true).second, "duplicate tensor " + entry.name);
+    }
+    (arena.device == Device::kCuda ? cuda_total : rocm_total) += arena.bytes;
+  }
+  Require(seen.size() == plan.tensor_count && rocm_total == plan.rocm_bytes &&
+          cuda_total == plan.cuda_bytes, "invalid placement totals");
+  // A malformed caller-supplied plan must never omit an enabled tensor.
+  for (const auto& [name, tensor] : checkpoint.tensors()) {
+    (void)tensor;
+    const bool required = name.starts_with("mtp_") ? plan.mtp :
+                          Vision(name) ? plan.vision : true;
+    Require(seen.contains(name) == required, "incorrect tensor selection: " + name);
+  }
+  for (const auto& arena : plan.arenas) {
+    const auto& allocator = ops(arena.device);
+    Require(bool(allocator.allocate) && bool(allocator.upload), "device unavailable");
+    auto allocation = allocator.allocate(arena.bytes);
+    Require(bool(allocation), "device allocation failed: " + arena.name);
+    allocations_.push_back(std::move(allocation));
+  }
+  std::vector<std::uint8_t> buffer(staging_bytes);
+  tensors_.reserve(plan.tensor_count);
+  struct LoadItem {
+    const TensorView* tensor;
+    std::size_t arena;
+    std::uint64_t offset;
+  };
+  std::vector<LoadItem> items;
+  items.reserve(plan.tensor_count);
+  for (std::size_t i = 0; i < plan.arenas.size(); ++i) {
+    const auto& arena = plan.arenas[i];
+    auto* allocation = allocations_[i].get();
+    for (const auto& entry : arena.tensors) {
+      const auto& tensor = checkpoint.At(entry.name);
+      items.push_back({&tensor, i, entry.offset});
+      auto* ptr = reinterpret_cast<void*>(reinterpret_cast<std::uintptr_t>(allocation) + entry.offset);
+      tensors_.emplace(entry.name, DeviceTensor{arena.device, ptr, tensor.size_bytes,
+                                                 tensor.type, tensor.shape});
+    }
+  }
+  std::ranges::sort(items, [](const LoadItem& a, const LoadItem& b) {
+    return std::pair{a.tensor->shard, a.tensor->offset} <
+           std::pair{b.tensor->shard, b.tensor->offset};
+  });
+  const bool trace = std::getenv("NEMOCHONK_TRACE") != nullptr;
+  const auto start = std::chrono::steady_clock::now();
+  std::uint64_t loaded = 0;
+  std::uint64_t next_report = 2ull << 30;
+  const auto total = plan.rocm_bytes + plan.cuda_bytes;
+  if (trace) {
+    std::fprintf(stderr, "NemoChonk residency: allocated ROCm=%llu MiB CUDA=%llu MiB tensors=%zu\n",
+                 static_cast<unsigned long long>(plan.rocm_bytes >> 20),
+                 static_cast<unsigned long long>(plan.cuda_bytes >> 20), items.size());
+    std::fflush(stderr);
+  }
+  for (const auto& item : items) {
+    const auto& tensor = *item.tensor;
+    const auto& arena = plan.arenas[item.arena];
+    auto* allocation = allocations_[item.arena].get();
+    for (std::uint64_t offset = 0; offset < tensor.size_bytes;) {
+      const auto size = std::min<std::uint64_t>(buffer.size(), tensor.size_bytes - offset);
+      const auto chunk = std::span(buffer).first(size);
+      checkpoint.Read(tensor, offset, chunk);
+      ops(arena.device).upload(allocation, item.offset + offset, chunk);
+      offset += size;
+      loaded += size;
+      if (trace && loaded >= next_report) {
+        const auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        std::fprintf(stderr, "NemoChonk residency: %llu/%llu MiB %.1f MiB/s\n",
+                     static_cast<unsigned long long>(loaded >> 20),
+                     static_cast<unsigned long long>(total >> 20),
+                     seconds > 0 ? loaded / 1048576.0 / seconds : 0.0);
+        std::fflush(stderr);
+        next_report += 2ull << 30;
+      }
+    }
+  }
+  Require(tensors_.size() == plan.tensor_count, "incomplete upload");
+  if (trace) {
+    const auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    std::fprintf(stderr, "NemoChonk residency: uploaded %llu bytes in %.2f s\n",
+                 static_cast<unsigned long long>(loaded), seconds);
+    std::fflush(stderr);
+  }
+}
+const DeviceTensor* ResidentWeights::Find(std::string_view name) const {
+  const auto it = tensors_.find(std::string(name));
+  return it == tensors_.end() ? nullptr : &it->second;
+}
+const DeviceTensor& ResidentWeights::At(std::string_view name) const {
+  const auto* result = Find(name);
+  Require(result != nullptr, "requested tensor is not resident: " + std::string(name));
+  return *result;
+}
+}  // namespace nemochonk
