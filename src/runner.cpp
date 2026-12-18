@@ -1,18 +1,24 @@
 #include "runner.hpp"
 #include "forward.hpp"
 #include "tokenizer.hpp"
+#include "vision.hpp"
 
 #include <gufo/ext/cache.hpp>
 #include <gufo/ext/component_cache_resources.hpp>
+#include <gufo/ext/host.hpp>
+#include <gufo/ext/image.hpp>
 #include <gufo/ext/sampling.hpp>
+#include <gufo/ext/sha256.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -32,6 +38,33 @@ using gufo::ext::TextRunnerState;
 using gufo::ext::TextRunnerToken;
 
 constexpr std::size_t kVocab = 262144;
+
+struct NemoPromptImage {
+  ImageGrid grid;
+  PreparedImage prepared;
+  std::array<std::uint8_t, 32> digest{};
+  std::size_t first{0};
+  std::size_t tokens{0};
+  std::size_t image_tokens{0};
+  mutable std::mutex mutex;
+  mutable bool encoded{false};
+  mutable std::vector<float> embeddings;
+};
+
+struct NemoPromptContext final : gufo::ext::TextPromptContext {
+  std::vector<std::shared_ptr<NemoPromptImage>> images;
+
+  [[nodiscard]] std::size_t PrefillStop(std::size_t position,
+                                        bool up) const override {
+    for (const auto& image : images) {
+      const auto begin = image->first;
+      const auto end = begin + image->tokens;
+      if (position > begin && position < end) return up ? end : begin;
+    }
+    return position;
+  }
+};
+
 class NemoState;
 class EmptySlot final : public gufo::cache::Slot {
  public:
@@ -94,8 +127,13 @@ class EmptyAdapter final : public gufo::cache::Adapter {
   std::vector<gufo::cache::Rows> PlanPrefill(const gufo::cache::Slot&,
                                              gufo::cache::Rows first,
                                              gufo::cache::Rows end) const override {
-    return end >= first ? std::vector<gufo::cache::Rows>{end}
-                        : std::vector<gufo::cache::Rows>{};
+    std::vector<gufo::cache::Rows> plan;
+    if (end <= first) return plan;
+    for (auto at = first; at < end;) {
+      at = std::min(end, at + kPrefillChunkTokens);
+      plan.push_back(at);
+    }
+    return plan;
   }
   void BeginRestore(gufo::cache::Slot&,
                     std::span<const gufo::cache::ComponentPosition>) override;
@@ -187,6 +225,13 @@ class NemoState final : public TextRunnerState {
   }
   [[nodiscard]] bool cancelled() const {
     return cancelled_ && cancelled_();
+  }
+  void SetPrompt(std::shared_ptr<const NemoPromptContext> prompt) {
+    prompt_ = std::move(prompt);
+  }
+  [[nodiscard]] const std::shared_ptr<const NemoPromptContext>& prompt()
+      const {
+    return prompt_;
   }
   void CaptureSnapshot(std::span<std::byte> bytes) {
     const auto session_bytes = session_->SnapshotBytes();
@@ -291,6 +336,7 @@ class NemoState final : public TextRunnerState {
  private:
   std::shared_ptr<ForwardModel> parent_;
   std::unique_ptr<ForwardSession> session_;
+  std::shared_ptr<const NemoPromptContext> prompt_;
   std::vector<float> logits_;
   bool has_logits_{};
   CancellationCheck cancelled_;
@@ -397,12 +443,17 @@ class NemoRunner final : public gufo::ext::HipTextModelRunner {
  public:
   NemoRunner(std::shared_ptr<ForwardModel> model,
              std::unique_ptr<TekkenTokenizer> tokenizer,
-             std::uint32_t max_context)
+             std::uint32_t max_context, std::filesystem::path checkpoint,
+             std::filesystem::path kernel_directory,
+             std::size_t draft_depth)
       : model_(std::move(model)),
         tokenizer_(std::move(tokenizer)),
         max_context_(std::max<std::uint32_t>(
             1, std::min<std::uint32_t>(max_context, model_->context()))),
-        snapshot_bytes_(model_->SnapshotBytes() + 8 + kVocab * sizeof(float)) {}
+        snapshot_bytes_(model_->SnapshotBytes() + 8 + kVocab * sizeof(float)),
+        checkpoint_(std::move(checkpoint)),
+        kernel_directory_(std::move(kernel_directory)),
+        draft_depth_(draft_depth) {}
 
   [[nodiscard]] TextRunnerDescriptor Descriptor() const override {
     return {
@@ -411,17 +462,17 @@ class NemoRunner final : public gufo::ext::HipTextModelRunner {
         .max_context = max_context_,
         .capabilities =
             {
-                .supports_vision = false,
+                .supports_vision = true,
                 .incremental_prefill = true,
                 .final_token_advance_required = true,
                 .incremental_text_is_exact = false,
-                .multi_token_decode = false,
+                .multi_token_decode = draft_depth_ > 0,
                 .batched_multi_token_decode = false,
                 .prefix_reuse = true,
             },
         .scheduling =
             {
-                .pass_tokens = 64,
+                .pass_tokens = kPrefillChunkTokens,
                 .max_layer_groups = 1,
                 .max_yield_decode_width = 1,
             },
@@ -508,6 +559,154 @@ class NemoRunner final : public gufo::ext::HipTextModelRunner {
     return tokens;
   }
 
+  [[nodiscard]] std::optional<gufo::ext::TextPreparedPrompt> PreparePrompt(
+      const gufo::ext::ChatRequest& request) const override {
+    bool has_images = false;
+    for (const auto& message : request.messages)
+      if (!message.images.empty()) has_images = true;
+    if (!has_images) {
+      auto tokens = RenderAndTokenize(request);
+      if (!tokens) return std::nullopt;
+      return gufo::ext::TextPreparedPrompt{std::move(*tokens), {}, 0};
+    }
+    if (request.messages.empty()) return std::nullopt;
+    auto make_image =
+        [&](const gufo::ext::ChatMessage::ImagePart& part) {
+          if (!part.bytes || part.bytes->empty())
+            throw std::invalid_argument("empty image");
+          gufo::core::Image decoded;
+          try {
+            decoded = gufo::core::DecodeImage(*part.bytes);
+          } catch (const std::exception& error) {
+            throw std::invalid_argument(std::string("image decode failed: ") +
+                                        error.what());
+          }
+          if (decoded.width == 0 || decoded.height == 0 ||
+              decoded.width > std::numeric_limits<int>::max() ||
+              decoded.height > std::numeric_limits<int>::max())
+            throw std::invalid_argument("invalid image dimensions");
+          const auto width = static_cast<int>(decoded.width);
+          const auto height = static_cast<int>(decoded.height);
+          if (decoded.pixels.size() !=
+              static_cast<std::size_t>(width) * height * 3)
+            throw std::invalid_argument("invalid decoded image pixels");
+          auto image = std::make_shared<NemoPromptImage>();
+          image->grid = PlanImage(width, height);
+          image->prepared =
+              PreprocessRgb8(decoded.pixels.data(), width, height);
+          image->image_tokens = static_cast<std::size_t>(image->grid.token_rows) *
+                                image->grid.token_cols;
+          image->tokens = static_cast<std::size_t>(image->grid.token_rows) *
+                          (image->grid.token_cols + 1);
+          gufo::crypto::Sha256Hasher hash;
+          const std::uint64_t dims[2] = {decoded.width, decoded.height};
+          hash.Update({reinterpret_cast<const std::uint8_t*>(dims),
+                       sizeof dims});
+          hash.Update(decoded.pixels);
+          image->digest = hash.Finish();
+          return image;
+        };
+    std::vector<std::shared_ptr<NemoPromptImage>> images;
+    std::vector<TextRunnerToken> tokens;
+    auto append_text = [&](std::string_view text, bool parse_special) {
+      const auto body = tokenizer_->Encode(text, parse_special);
+      tokens.insert(tokens.end(), body.begin(), body.end());
+    };
+    auto append_content = [&](const gufo::ext::ChatMessage& message,
+                              bool parse_special) {
+      std::size_t cursor = 0;
+      for (const auto& part : message.images) {
+        const auto at = std::min(part.offset, message.content.size());
+        if (at < cursor)
+          throw std::invalid_argument("image offsets must be ascending");
+        if (at > cursor)
+          append_text(
+              std::string_view(message.content).substr(cursor, at - cursor),
+              parse_special);
+        auto image = make_image(part);
+        image->first = tokens.size();
+        const auto placeholders = PlaceholderTokens(image->grid);
+        if (placeholders.size() != image->tokens)
+          throw std::logic_error("image placeholder count mismatch");
+        tokens.insert(tokens.end(), placeholders.begin(), placeholders.end());
+        images.push_back(std::move(image));
+        cursor = at;
+      }
+      if (cursor < message.content.size())
+        append_text(std::string_view(message.content).substr(cursor),
+                    parse_special);
+    };
+    if (request.messages.size() == 1 &&
+        request.messages.front().role == gufo::ext::ChatRole::kUser) {
+      tokens.push_back(1);
+      tokens.push_back(3);
+      append_content(request.messages.front(), false);
+      tokens.push_back(4);
+    } else {
+      tokens.push_back(1);
+      for (const auto& message : request.messages) {
+        if (message.role == gufo::ext::ChatRole::kAssistant) {
+          append_content(message, true);
+          append_text("</s>", true);
+        } else if (message.role == gufo::ext::ChatRole::kSystem) {
+          append_text("[SYSTEM_PROMPT]", true);
+          append_content(message, true);
+          append_text("[/SYSTEM_PROMPT]", true);
+        } else {
+          append_text("[INST]", true);
+          append_content(message, true);
+          append_text("[/INST]", true);
+        }
+      }
+    }
+    auto context = std::make_shared<NemoPromptContext>();
+    gufo::crypto::Sha256Hasher running;
+    constexpr std::string_view kIdentity = "nemochonk-vision-v1";
+    running.Update({reinterpret_cast<const std::uint8_t*>(kIdentity.data()),
+                    kIdentity.size()});
+    for (const auto& image : images) {
+      const auto before = running.Digest();
+      context->cache_prefixes.push_back(
+          {image->first,
+           image == images.front()
+               ? std::vector<std::uint8_t>{}
+               : std::vector<std::uint8_t>(before.begin(), before.end())});
+      const std::uint64_t position[2] = {
+          static_cast<std::uint64_t>(image->first),
+          static_cast<std::uint64_t>(image->tokens)};
+      running.Update({reinterpret_cast<const std::uint8_t*>(position),
+                      sizeof position});
+      running.Update(image->digest);
+    }
+    const auto full = running.Finish();
+    context->cache_identity.assign(full.begin(), full.end());
+    context->images = std::move(images);
+    return gufo::ext::TextPreparedPrompt{std::move(tokens),
+                                         std::move(context), 0};
+  }
+
+  [[nodiscard]] std::optional<std::size_t> CountPromptTokens(
+      const gufo::ext::ChatRequest& request) const override {
+    const auto prompt = PreparePrompt(request);
+    if (!prompt) return std::nullopt;
+    return prompt->tokens.size();
+  }
+
+  void SetPromptContext(
+      TextRunnerState& state,
+      std::shared_ptr<const gufo::ext::TextPromptContext> context) const override {
+    auto& value = RequireState(state);
+    if (!context) {
+      value.SetPrompt({});
+      return;
+    }
+    auto* prompt = dynamic_cast<const NemoPromptContext*>(context.get());
+    if (prompt == nullptr)
+      throw std::invalid_argument("invalid nemochonk prompt context");
+    value.SetPrompt(
+        std::static_pointer_cast<const NemoPromptContext>(std::move(context)));
+  }
+
   [[nodiscard]] std::string Decode(
       std::span<const TextRunnerToken> tokens) const override {
     std::vector<TokenId> ids(tokens.begin(), tokens.end());
@@ -565,8 +764,41 @@ class NemoRunner final : public gufo::ext::HipTextModelRunner {
     ids.reserve(consumed);
     for (std::size_t i = offset; i < end; ++i)
       ids.push_back(static_cast<std::uint32_t>(prompt[i]));
+    std::vector<ForwardEmbeddingOverride> overrides;
+    if (value.prompt()) {
+      const std::size_t dim = model_->config().dim;
+      for (const auto& image : value.prompt()->images) {
+        const std::size_t image_end = image->first + image->tokens;
+        if (image_end <= offset || image->first >= end) continue;
+        const auto& embeddings = EncodedImage(*image);
+        const auto cols = static_cast<std::size_t>(image->grid.token_cols);
+        const std::size_t row_width = cols + 1;
+        const std::size_t lo = std::max(offset, image->first);
+        const std::size_t hi = std::min(end, image_end);
+        for (std::size_t position = lo; position < hi; ++position) {
+          const std::size_t local = position - image->first;
+          const std::size_t col = local % row_width;
+          if (col >= cols) continue;
+          if (static_cast<std::uint32_t>(prompt[position]) !=
+              VisionSpec::kImageToken)
+            throw std::logic_error(
+                "image embedding span does not contain image tokens");
+          const std::size_t row = local / row_width;
+          const std::size_t embedding_row = row * cols + col;
+          ForwardEmbeddingOverride item;
+          item.position = position;
+          item.values =
+              std::span<const float>(embeddings.data() + embedding_row * dim,
+                                     dim);
+          overrides.push_back(item);
+        }
+      }
+    }
     const bool want = end == prompt.size() || end == max_context_;
-    auto logits = value.session().Prefill(ids, want);
+    auto logits = overrides.empty()
+                      ? value.session().Prefill(ids, want)
+                      : value.session().PrefillWithEmbeddings(ids, want,
+                                                              overrides);
     if (want)
       value.SetLogits(std::move(logits));
     else
@@ -601,16 +833,130 @@ class NemoRunner final : public gufo::ext::HipTextModelRunner {
     value.SetLogits(std::move(logits));
   }
 
+  [[nodiscard]] TextDecodeStep DecodeStep(
+      TextRunnerState& state, std::size_t max_tokens,
+      gufo::sampling::SamplerState& sampler) const override {
+    auto& value = RequireState(state);
+    if (max_tokens == 0) return {};
+    const bool greedy = sampler.config().can_use_unmodified_argmax() &&
+                        !sampler.SaveDrawState().pending.has_value() &&
+                        !sampler.ForcedToken().has_value();
+    if (draft_depth_ == 0 || !model_->MtpEnabled() || max_tokens == 1 ||
+        !greedy || !value.has_logits() || !value.session().MtpReady()) {
+      return TextModelRunner::DecodeStep(state, max_tokens, sampler);
+    }
+    const auto& first_logits = value.logits();
+    if (first_logits.empty() || first_logits.size() != kVocab)
+      throw std::runtime_error("nemochonk invalid logits");
+    const auto first =
+        static_cast<TextRunnerToken>(sampler.Sample(first_logits));
+    const bool first_stop = tokenizer_->IsStop(first);
+    if (first_stop) {
+      TextDecodeStep stopped;
+      stopped.stop = true;
+      stopped.terminal_logprobs = gufo::sampling::CollectRequestedLogprobs(
+          first_logits, first, sampler.config());
+      return stopped;
+    }
+    TextDecodeSelection first_selection{
+        .stop = false,
+        .token = first,
+        .piece = tokenizer_->Decode({first}),
+        .logprobs = gufo::sampling::CollectRequestedLogprobs(
+            first_logits, first, sampler.config())};
+    const std::size_t wanted =
+        std::min<std::size_t>(draft_depth_, max_tokens - 1);
+    std::vector<std::uint32_t> drafts;
+    if (wanted > 0)
+      drafts = value.session().Draft(static_cast<std::uint32_t>(first), wanted);
+    value.SetLogits(value.session().Advance(first, true));
+    TextDecodeStep step;
+    step.selections.push_back(std::move(first_selection));
+    std::size_t accepted = 0;
+    for (const auto draft : drafts) {
+      if (step.selections.size() >= max_tokens) break;
+      if (draft >= kVocab) break;
+      const auto& current = value.logits();
+      if (current.empty() || current.size() != kVocab)
+        throw std::runtime_error("nemochonk invalid draft logits");
+      const auto target =
+          static_cast<TextRunnerToken>(sampler.Sample(current));
+      if (target != static_cast<TextRunnerToken>(draft)) break;
+      const auto logprobs = gufo::sampling::CollectRequestedLogprobs(
+          current, draft, sampler.config());
+      if (tokenizer_->IsStop(draft)) {
+        step.stop = true;
+        step.terminal_logprobs = logprobs;
+        break;
+      }
+      step.selections.push_back({
+          .stop = false,
+          .token = draft,
+          .piece = tokenizer_->Decode({draft}),
+          .logprobs = logprobs});
+      ++accepted;
+      value.SetLogits(
+          value.session().Advance(draft, true));
+    }
+    step.draft_rounds = drafts.empty() ? 0 : 1;
+    step.draft_tokens = drafts.size();
+    step.draft_accepted_tokens = accepted;
+    return step;
+  }
+
   [[nodiscard]] std::size_t CheckpointPosition(
       const TextRunnerState& state) const override {
     return dynamic_cast<const NemoState&>(state).position();
   }
 
  private:
+  VisionTower& EnsureVision() const {
+    std::lock_guard lock(vision_mutex_);
+    if (!vision_) {
+      VisionOptions options;
+      options.checkpoint = checkpoint_;
+      options.kernel_directory = kernel_directory_;
+      options.device = Device::kRocm;
+      options.ordinal = 0;
+      options.rocm_placement = RocmPlacement::kPinnedUma;
+      vision_ = std::make_unique<VisionTower>(std::move(options));
+      gufo::server::Logger::Info(
+          "vision", "event=lazy_create checkpoint=" + checkpoint_.string() +
+                        " kernel_directory=" + kernel_directory_.string());
+    }
+    return *vision_;
+  }
+  const std::vector<float>& EncodedImage(const NemoPromptImage& image) const {
+    std::lock_guard lock(image.mutex);
+    if (!image.encoded) {
+      const auto result = EnsureVision().Encode(image.prepared);
+      const auto expected = image.image_tokens * model_->config().dim;
+      if (result.embeddings.size() != expected ||
+          result.grid.token_rows != image.grid.token_rows ||
+          result.grid.token_cols != image.grid.token_cols)
+        throw std::logic_error("vision embedding size or grid mismatch");
+      image.embeddings = result.embeddings;
+      image.encoded = true;
+      gufo::server::Logger::Info(
+          "vision", "event=lazy_encode grid=" +
+                        std::to_string(image.grid.token_rows) + "x" +
+                        std::to_string(image.grid.token_cols) +
+                        " image_tokens=" + std::to_string(image.image_tokens) +
+                        " embedding_values=" +
+                        std::to_string(image.embeddings.size()));
+    }
+    return image.embeddings;
+  }
+
   std::shared_ptr<ForwardModel> model_;
   std::unique_ptr<TekkenTokenizer> tokenizer_;
   std::uint32_t max_context_;
   std::size_t snapshot_bytes_;
+  std::filesystem::path checkpoint_;
+  std::filesystem::path kernel_directory_;
+  std::size_t draft_depth_{0};
+  mutable std::mutex vision_mutex_;
+  mutable std::unique_ptr<VisionTower> vision_;
 };
 }  // namespace
 
@@ -632,16 +978,44 @@ std::shared_ptr<gufo::ext::TextModelRunner> CreateRunner(
         kernel_env != nullptr && *kernel_env != '\0'
             ? std::filesystem::path(kernel_env)
             : std::filesystem::path(__FILE__).parent_path().parent_path() / "build";
-    model_options.weights.rocm_bytes = std::uint64_t{43000} << 20;
+    const auto speculative = options.speculative.backend;
+    model_options.weights.rocm_bytes =
+        (speculative == gufo::ext::TextSpeculativeBackend::kMtp
+             ? std::uint64_t{45000}
+             : std::uint64_t{43000}) << 20;
     model_options.weights.cuda_bytes = std::uint64_t{14848} << 20;
     model_options.weights.vision = false;
-    model_options.weights.mtp = false;
+    if (speculative != gufo::ext::TextSpeculativeBackend::kDisabled &&
+        speculative != gufo::ext::TextSpeculativeBackend::kMtp) {
+      if (error != nullptr)
+        *error = "nemochonk supports only MTP speculative decoding";
+      return nullptr;
+    }
+    model_options.weights.mtp =
+        speculative == gufo::ext::TextSpeculativeBackend::kMtp;
     const std::uint32_t requested =
         options.max_context != 0 ? options.max_context : 65536;
     model_options.context = requested;
+    if (model_options.weights.mtp &&
+        options.speculative.max_draft_tokens == 0) {
+      if (error != nullptr)
+        *error = "nemochonk MTP draft token limit must be positive";
+      return nullptr;
+    }
     auto model = ForwardModel::Open(model_options);
-    return std::make_shared<NemoRunner>(std::move(model), std::move(tokenizer),
-                                        requested);
+    const std::size_t draft_depth =
+        model_options.weights.mtp
+            ? std::min<std::size_t>(model->MtpDepth(),
+                                    options.speculative.max_draft_tokens)
+            : 0;
+    if (model_options.weights.mtp && draft_depth == 0) {
+      if (error != nullptr)
+        *error = "nemochonk checkpoint has no MTP draft depth";
+      return nullptr;
+    }
+    return std::make_shared<NemoRunner>(
+        std::move(model), std::move(tokenizer), requested, root,
+        model_options.kernel_directory, draft_depth);
   } catch (const std::exception& e) {
     if (error != nullptr) *error = e.what();
     return nullptr;

@@ -9,8 +9,10 @@ gufo_extension_target(
   SOURCES
     src/gpu_allocators.cpp
     src/forward.cpp
+    src/mtp.cpp
     src/provider.cpp
     src/runner.cpp
+    src/vision.cpp
     src/tokenizer.cpp
     src/pretokenizer.cpp
     src/unicode.cpp

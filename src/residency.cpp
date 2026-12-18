@@ -50,6 +50,33 @@ PlacementPlan PlanResident(const Checkpoint& checkpoint, PlacementOptions option
     return std::pair{a.second->shard, a.second->offset} <
            std::pair{b.second->shard, b.second->offset};
   });
+  if (options.mtp_only) {
+    Require(options.mtp, "mtp_only requires mtp enabled");
+    std::uint64_t bytes = 0;
+    std::vector<TensorPlacement> tensors;
+    for (const auto& [name, t] : ordered) {
+      if (!name.starts_with("mtp_")) continue;
+      const auto offset = Align(bytes);
+      Require(t->size_bytes <= std::numeric_limits<std::uint64_t>::max() - offset,
+              "arena overflow");
+      tensors.push_back({name, offset});
+      bytes = offset + t->size_bytes;
+    }
+    Require(!tensors.empty(), "no MTP tensors selected");
+    bytes = Align(bytes);
+    PlacementPlan result;
+    const bool cuda = bytes <= options.cuda_bytes && bytes > options.rocm_bytes;
+    Require(cuda || bytes <= options.rocm_bytes,
+            "MTP weights do not fit either selected device budget");
+    result.mtp_only = true;
+    result.mtp = true;
+    result.vision = false;
+    result.tensor_count = tensors.size();
+    result.arenas.push_back({"mtp", cuda ? Device::kCuda : Device::kRocm, bytes,
+                             std::move(tensors)});
+    (cuda ? result.cuda_bytes : result.rocm_bytes) = bytes;
+    return result;
+  }
   std::size_t count = 0;
   for (const auto& [name, t] : ordered) {
     std::size_t i;
@@ -122,6 +149,7 @@ PlacementPlan PlanResident(const Checkpoint& checkpoint, PlacementOptions option
   result.tensor_count = count;
   result.vision = options.vision;
   result.mtp = options.mtp;
+  result.mtp_only = false;
   for (std::size_t i = 0; i < group.size(); ++i) {
     if (!group[i].bytes) continue;
     group[i].device = ((i < n && i >= n - chosen) ||
@@ -160,7 +188,8 @@ ResidentWeights::ResidentWeights(const Checkpoint& checkpoint, const PlacementPl
   // A malformed caller-supplied plan must never omit an enabled tensor.
   for (const auto& [name, tensor] : checkpoint.tensors()) {
     (void)tensor;
-    const bool required = name.starts_with("mtp_") ? plan.mtp :
+    const bool required = plan.mtp_only ? (name.starts_with("mtp_") && plan.mtp) :
+                          name.starts_with("mtp_") ? plan.mtp :
                           Vision(name) ? plan.vision : true;
     Require(seen.contains(name) == required, "incorrect tensor selection: " + name);
   }

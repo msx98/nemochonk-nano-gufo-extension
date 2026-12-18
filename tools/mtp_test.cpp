@@ -1,0 +1,184 @@
+#include "../src/mtp.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <iostream>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+std::uint16_t ToBf16(float value) {
+  std::uint32_t bits{};
+  std::memcpy(&bits, &value, sizeof(bits));
+  const std::uint32_t lsb = (bits >> 16) & 1;
+  bits += 0x7fffu + lsb;
+  return static_cast<std::uint16_t>(bits >> 16);
+}
+struct Lcg {
+  std::uint64_t state{0x123456789abcdef0ull};
+  std::uint32_t Next() {
+    state = state * 6364136223846793005ull + 1442695040888963407ull;
+    return static_cast<std::uint32_t>(state >> 32);
+  }
+  float Signed(float scale) {
+    return (float(Next() >> 8) / 16777216.0f - 0.5f) * scale;
+  }
+};
+bool AllFinite(const std::vector<float>& values) {
+  return std::all_of(values.begin(), values.end(),
+                     [](float v) { return std::isfinite(v); });
+}
+}  // namespace
+
+int main(int argc, char** argv) {
+  if (argc < 3) {
+    std::cerr << "usage: mtp_test CHECKPOINT KERNEL_DIR [--rocm-mib N] "
+                 "[--cuda-mib N] [--context N] [--depth N] [--embed-rows N] "
+                 "[--lm-rows N]\n";
+    return 2;
+  }
+  try {
+    std::uint64_t rocm_mib = 0, cuda_mib = 4096;
+    std::size_t context = 32, depth = 3, embed_rows = 64, lm_rows = 128;
+    for (int i = 3; i < argc; ++i) {
+      const std::string flag = argv[i];
+      if (i + 1 >= argc) throw std::runtime_error("missing value for " + flag);
+      const std::string value = argv[++i];
+      if (flag == "--rocm-mib") rocm_mib = std::stoull(value);
+      else if (flag == "--cuda-mib") cuda_mib = std::stoull(value);
+      else if (flag == "--context") context = std::stoull(value);
+      else if (flag == "--depth") depth = std::stoull(value);
+      else if (flag == "--embed-rows") embed_rows = std::stoull(value);
+      else if (flag == "--lm-rows") lm_rows = std::stoull(value);
+      else throw std::runtime_error("unknown flag " + flag);
+    }
+    nemochonk::Checkpoint checkpoint(argv[1]);
+    const auto& config = checkpoint.config();
+    nemochonk::PlacementOptions placement;
+    placement.rocm_bytes = rocm_mib << 20;
+    placement.cuda_bytes = cuda_mib << 20;
+    placement.vision = false;
+    placement.mtp = true;
+    placement.mtp_only = true;
+    const auto plan = nemochonk::PlanResident(checkpoint, placement);
+    if (plan.arenas.size() != 1)
+      throw std::runtime_error("expected one MTP arena");
+    const auto device = plan.arenas[0].device;
+    nemochonk::DeviceAllocator rocm, cuda;
+    if (plan.rocm_bytes) {
+      rocm = nemochonk::MakeRocmAllocator(0, nemochonk::RocmPlacement::kPinnedUma);
+    }
+    if (plan.cuda_bytes) cuda = nemochonk::MakeCudaAllocator(0);
+    const nemochonk::DeviceAllocator empty;
+    const auto load_start = std::chrono::steady_clock::now();
+    nemochonk::ResidentWeights weights(
+        checkpoint, plan, plan.rocm_bytes ? rocm : empty,
+        plan.cuda_bytes ? cuda : empty, 32u << 20);
+    const auto load_ms = std::chrono::duration<double, std::milli>(
+                             std::chrono::steady_clock::now() - load_start)
+                             .count();
+    std::cout << "loaded MTP weights device="
+              << (device == nemochonk::Device::kCuda ? "CUDA" : "ROCm")
+              << " mib=" << (plan.rocm_bytes + plan.cuda_bytes) / 1048576.0
+              << " tensors=" << plan.tensor_count << " ms=" << load_ms
+              << std::endl;
+    const auto& alloc = device == nemochonk::Device::kCuda ? cuda : rocm;
+    Lcg rng;
+    const auto make_table = [&](std::size_t rows, const char* label) {
+      const auto bytes = rows * config.dim * sizeof(std::uint16_t);
+      std::vector<std::uint16_t> host(rows * config.dim);
+      for (auto& v : host) v = ToBf16(rng.Signed(0.2f));
+      auto allocation = alloc.allocate(bytes);
+      if (!allocation) throw std::runtime_error(std::string("alloc ") + label);
+      alloc.upload(allocation.get(), 0,
+                   {reinterpret_cast<const std::uint8_t*>(host.data()), bytes});
+      nemochonk::DeviceTensor tensor{device, allocation.get(), bytes,
+                                     gufo::safetensors::Dtype::kBF16,
+                                     {rows, config.dim}};
+      return std::make_pair(std::move(allocation), tensor);
+    };
+    auto embed_table = make_table(embed_rows, "embedding");
+    auto lm_table = make_table(lm_rows, "lm_head");
+    nemochonk::MtpSharedWeights shared{&embed_table.second, &lm_table.second};
+    nemochonk::MtpOptions options;
+    options.kernel_directory = argv[2];
+    options.context = context;
+    options.rocm_device = 0;
+    options.cuda_device = 0;
+    options.rocm_placement = nemochonk::RocmPlacement::kPinnedUma;
+    options.mxfp8_rounding = true;
+    auto model = nemochonk::MtpModel::Open(config, weights, shared, options);
+    auto session = model->NewSession();
+    std::cout << "opened MTP model depth=" << model->depth()
+              << " context=" << model->context()
+              << " state_bytes=" << session->StateBytes() << std::endl;
+    const auto make_hidden = [&](float shift) {
+      std::vector<float> hidden(config.dim);
+      for (std::size_t i = 0; i < hidden.size(); ++i) {
+        hidden[i] = 0.25f * std::sin(0.013f * float(i) + shift) +
+                    0.1f * std::cos(0.071f * float(i) - shift);
+      }
+      return hidden;
+    };
+    const auto hidden = make_hidden(0.3f);
+    const std::uint32_t first_token = 5;
+    const auto r0 = session->Step(hidden, first_token, 0, true, true);
+    if (r0.logits.size() != lm_rows || r0.hidden.size() != config.dim ||
+        !AllFinite(r0.logits) || !AllFinite(r0.hidden))
+      throw std::runtime_error("invalid first step result");
+    std::cout << "step0 token=" << r0.token << " logits[0..3]=";
+    for (std::size_t i = 0; i < std::min<std::size_t>(4, r0.logits.size()); ++i)
+      std::cout << (i ? "," : "") << r0.logits[i];
+    std::cout << " hidden[0..2]=";
+    for (std::size_t i = 0; i < 3; ++i)
+      std::cout << (i ? "," : "") << r0.hidden[i];
+    std::cout << std::endl;
+    session->Reset();
+    const auto again = session->Step(hidden, first_token, 0, true, true);
+    if (again.token != r0.token || again.logits != r0.logits ||
+        again.hidden != r0.hidden)
+      throw std::runtime_error("MTP reset is not deterministic");
+    session->Reset();
+    std::vector<float> draft_logits;
+    const auto draft =
+        session->Draft(hidden, first_token, 0, depth, &draft_logits);
+    if (draft.size() != depth || draft_logits.size() != lm_rows ||
+        !AllFinite(draft_logits))
+      throw std::runtime_error("invalid draft result");
+    std::cout << "draft tokens:";
+    for (auto t : draft) std::cout << " " << t;
+    std::cout << std::endl;
+    session->Reset();
+    const auto s0 = session->Step(hidden, first_token, 0, true, true);
+    const auto s1 = session->Step(s0.hidden, s0.token, 1, true, true);
+    const auto s2 = session->Step(s1.hidden, s1.token, 2, true, true);
+    if (draft[0] != s0.token || draft[1] != s1.token || draft[2] != s2.token)
+      throw std::runtime_error("sequential draft tokens disagree");
+    if (draft_logits != s2.logits)
+      throw std::runtime_error("sequential draft logits disagree");
+    std::cout << "sequential depth check passed" << std::endl;
+    const auto overwrite =
+        session->Step(hidden, first_token, 0, true, true);
+    if (overwrite.logits != r0.logits)
+      throw std::runtime_error("position 0 overwrite is not deterministic");
+    const auto overwrite1 =
+        session->Step(overwrite.hidden, overwrite.token, 1, true, true);
+    if (overwrite1.logits != s1.logits)
+      throw std::runtime_error("position 1 overwrite is not deterministic");
+    const auto other = session->Step(hidden, first_token + 1, 0, true, true);
+    if (other.logits == r0.logits)
+      throw std::runtime_error("token change did not alter MTP logits");
+    std::cout << "overwrite/rollback and token sensitivity checks passed"
+              << std::endl;
+    std::cout << "MTP TEST PASS" << std::endl;
+  } catch (const std::exception& error) {
+    std::cerr << "ERROR: " << error.what() << std::endl;
+    return 1;
+  }
+  return 0;
+}

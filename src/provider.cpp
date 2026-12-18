@@ -14,5 +14,11 @@ void nemochonk_provider_register(gufo::ext::Registry& registry) {
       .id = "nemochonk-nano",
       .probe = &nemochonk::Probe,
       .create = &nemochonk::CreateRunner,
+      .speculative_defaults =
+          {{.backend = "mtp",
+            .max_draft_tokens = 3,
+            .min_draft_tokens = 1,
+            .draft_policy = {},
+            .draft_policies = {}}},
   });
 }

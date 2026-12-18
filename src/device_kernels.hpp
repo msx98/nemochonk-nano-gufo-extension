@@ -9,7 +9,7 @@ enum class Op : int {
   kEmbed, kWideRead, kWideWrite, kNorm, kGemv, kRelu2, kAdd, kConv,
   kGdp, kGatedRms, kRoute, kExpertUp, kExpertDown, kExpertReduce,
   kQuantRound, kCacheWrite, kIndexScore, kAttentionScore, kSoftmax,
-  kAttentionValue, kScale
+  kAttentionValue, kScale, kGemm
 };
 struct Call {
   void* p[12]{};

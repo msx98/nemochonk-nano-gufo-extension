@@ -7,11 +7,15 @@
 #include <hipcub/hipcub.hpp>
 namespace radix = hipcub;
 #define RT(x) hip##x
+#define RT_FUNC_ATTR hipFuncSetAttribute
+#define RT_FUNC_MAX_DYN hipFuncAttributeMaxDynamicSharedMemorySize
 #else
 #include <cuda_runtime.h>
 #include <cub/cub.cuh>
 namespace radix = cub;
 #define RT(x) cuda##x
+#define RT_FUNC_ATTR cudaFuncSetAttribute
+#define RT_FUNC_MAX_DYN cudaFuncAttributeMaxDynamicSharedMemorySize
 #endif
 
 #include <cmath>
@@ -90,24 +94,30 @@ __global__ void embed(Call a) {
   if (i<width*streams) P<float>(a,1)[i] = bf16(P<uint16_t>(a,0)[size_t(token)*width+i%width]);
 }
 __global__ void wide_read(Call a) {
-  int i=blockIdx.x*blockDim.x+threadIdx.x;
-  if(i>=a.n[0])return;
+  const int width=a.n[0], streams=a.n[1], batch=a.n[2]>0?a.n[2]:1;
+  const int i=blockIdx.x*blockDim.x+threadIdx.x;
+  if(i>=width*batch)return;
+  const int b=i/width, col=i-b*width;
   float x=0;
-  for(int s=0;s<a.n[1];++s) x+=P<float>(a,0)[size_t(s)*a.n[0]+i]*sigmoid(bf16(P<uint16_t>(a,1)[s]));
+  for(int s=0;s<streams;++s)
+    x+=P<float>(a,0)[(size_t(b)*streams+s)*width+col]*sigmoid(bf16(P<uint16_t>(a,1)[s]));
   P<float>(a,2)[i]=x;
 }
 __global__ void wide_write(Call a) {
   int i=blockIdx.x*blockDim.x+threadIdx.x;
-  const int width=a.n[0], streams=a.n[1];
-  if(i>=width*streams)return;
-  const int s=i/width;
+  const int width=a.n[0], streams=a.n[1], batch=a.n[2]>0?a.n[2]:1;
+  if(i>=width*streams*batch)return;
+  const int b=i/(width*streams), rem=i-b*width*streams;
+  const int s=rem/width, col=rem-s*width;
   const float w=2.f*sigmoid(bf16(P<uint16_t>(a,2)[s]));
   const float r=1.f-a.f[0]*sigmoid(-bf16(P<uint16_t>(a,3)[s]));
-  P<float>(a,0)[i]=r*P<float>(a,0)[i]+w*P<float>(a,1)[i%width];
+  P<float>(a,0)[i]=r*P<float>(a,0)[i]+w*P<float>(a,1)[b*width+col];
 }
 __global__ void norm(Call a) {
   // kind 0: RMS with optional BF16 affine; kind 1: LayerNorm; kind 2: L2.
+  // n[1]=groups; n[3]!=0 broadcasts one affine weight/bias over all groups.
   const int size=a.n[0], kind=a.n[2], g=blockIdx.x;
+  const bool shared=a.n[3]!=0;
   const auto* in=P<float>(a,0)+size_t(g)*size;
   auto* out=P<float>(a,1)+size_t(g)*size;
   __shared__ float tmp[T];
@@ -119,8 +129,8 @@ __global__ void norm(Call a) {
       rsqrtf(fmaxf(0.f,ss/size-(kind==1?m*m:0.f))+a.f[0]);
   for(int i=threadIdx.x;i<size;i+=T) {
     float x=(in[i]-(kind==1?m:0.f))*inv;
-    if(a.p[2])x*=bf16(P<uint16_t>(a,2)[g*size+i]);
-    if(a.p[3])x+=bf16(P<uint16_t>(a,3)[g*size+i]);
+    if(a.p[2])x*=bf16(P<uint16_t>(a,2)[shared?i:size_t(g)*size+i]);
+    if(a.p[3])x+=bf16(P<uint16_t>(a,3)[shared?i:size_t(g)*size+i]);
     out[i]=x;
   }
 }
@@ -143,6 +153,46 @@ __global__ void gemv(Call a) {
   __shared__ float tmp[T];
   z=sum(z,tmp);
   if(threadIdx.x==0) P<float>(a,2)[row]=z;
+}
+__device__ float block_sum(float x, float* tmp) {
+  const int t=threadIdx.x;
+  tmp[t]=x;
+  __syncthreads();
+  for(int stride=blockDim.x/2;stride>0;stride/=2) {
+    if(t<stride)tmp[t]+=tmp[t+stride];
+    __syncthreads();
+  }
+  const float r=tmp[0];
+  __syncthreads();
+  return r;
+}
+__global__ void gemm(Call a) {
+  // One block per output row; cache the dequantized weight row in shared
+  // memory once, then loop over the batch tokens with GEMV-equivalent order.
+  extern __shared__ float smem[];
+  const int row=blockIdx.x, rows=a.n[0], cols=a.n[1], batch=a.n[2];
+  const auto* w=P<uint16_t>(a,0)+size_t(row)*cols;
+  const auto* x=P<float>(a,1);
+  const auto* scales=P<float>(a,3);
+  auto* out=P<float>(a,2);
+  auto* wrow=smem;
+  auto* tmp=smem+cols;
+  for(int i=threadIdx.x;i<cols;i+=T) {
+    float v=bf16(w[i]);
+    if(scales) {
+      float s=scales[size_t(row)*(cols/32)+i/32];
+      v=s==0.f?0.f:e4m3(pack_e4m3(v/s))*s;
+    }
+    wrow[i]=v;
+  }
+  __syncthreads();
+  for(int b=0;b<batch;++b) {
+    const auto* xb=x+size_t(b)*cols;
+    float z=0;
+    for(int i=threadIdx.x;i<cols;i+=T)z=fmaf(wrow[i],xb[i],z);
+    z=block_sum(z,tmp);
+    if(threadIdx.x==0)out[size_t(b)*rows+row]=z;
+  }
 }
 __global__ void relu(Call a) {
   int i=blockIdx.x*blockDim.x+threadIdx.x;
@@ -203,8 +253,10 @@ __global__ void gated_rms(Call a) {
 }
 __global__ void route(Call a) {
   if(threadIdx.x)return;
-  const int experts=a.n[0], active=a.n[1];
-  auto* ids=P<int>(a,2); auto* weights=P<float>(a,3);
+  const int experts=a.n[0], active=a.n[1], t=blockIdx.x;
+  const auto* logits=P<float>(a,0)+size_t(t)*experts;
+  auto* ids=P<int>(a,2)+size_t(t)*active;
+  auto* weights=P<float>(a,3)+size_t(t)*active;
   float total=0.f;
   for(int k=0;k<active;++k) {
     int best=-1; float score=-INFINITY;
@@ -212,11 +264,11 @@ __global__ void route(Call a) {
       bool used=false;
       for(int i=0;i<k;++i) used|=ids[i]==j;
       if(used) continue;
-      const float s=sigmoid(P<float>(a,0)[j])+P<float>(a,1)[j];
+      const float s=sigmoid(logits[j])+P<float>(a,1)[j];
       if(best<0||s>score) {best=j;score=s;}
     }
     ids[k]=best;
-    weights[k]=sigmoid(P<float>(a,0)[best]);total+=weights[k];
+    weights[k]=sigmoid(logits[best]);total+=weights[k];
   }
   for(int k=0;k<active;++k)weights[k]*=a.f[0]/total;
 }
@@ -335,16 +387,26 @@ extern "C" int nc_launch(int ordinal,int opcode,const Call* p) {
   const auto a=*p;
   switch(static_cast<Op>(opcode)) {
     case Op::kEmbed: embed<<<blocks(a.n[0]*a.n[1]),T>>>(a);break;
-    case Op::kWideRead: wide_read<<<blocks(a.n[0]),T>>>(a);break;
-    case Op::kWideWrite: wide_write<<<blocks(a.n[0]*a.n[1]),T>>>(a);break;
+    case Op::kWideRead: wide_read<<<blocks(int64_t(a.n[0])*(a.n[2]>0?a.n[2]:1)),T>>>(a);break;
+    case Op::kWideWrite: wide_write<<<blocks(int64_t(a.n[0])*a.n[1]*(a.n[2]>0?a.n[2]:1)),T>>>(a);break;
     case Op::kNorm: norm<<<a.n[1],T>>>(a);break;
     case Op::kGemv: gemv<<<a.n[0],T>>>(a);break;
+    case Op::kGemm: {
+      const int shared=int((a.n[1]+T)*sizeof(float));
+      if(shared>48*1024) {
+        const void* func=reinterpret_cast<const void*>(gemm);
+        const auto st=RT_FUNC_ATTR(func,RT_FUNC_MAX_DYN,shared);
+        if(st!=RT(Success))return int(st);
+      }
+      gemm<<<a.n[0],T,shared>>>(a);
+      break;
+    }
     case Op::kRelu2: relu<<<blocks(a.n[0]),T>>>(a);break;
     case Op::kAdd: add<<<blocks(a.n[0]),T>>>(a);break;
     case Op::kConv: conv<<<blocks(a.n[0]),T>>>(a);break;
     case Op::kGdp: gdp<<<dim3(a.n[1],a.n[3]),T>>>(a);break;
     case Op::kGatedRms: gated_rms<<<a.n[1],T>>>(a);break;
-    case Op::kRoute: route<<<1,1>>>(a);break;
+    case Op::kRoute: route<<<int(a.n[2]>0?a.n[2]:1),1>>>(a);break;
     case Op::kExpertUp: expert<false><<<dim3(a.n[0],a.n[2]),T>>>(a);break;
     case Op::kExpertDown: expert<true><<<dim3(a.n[0],a.n[2]),T>>>(a);break;
     case Op::kExpertReduce: expert_reduce<<<blocks(a.n[0]),T>>>(a);break;

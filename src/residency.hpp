@@ -15,6 +15,9 @@ struct PlacementOptions {
   std::uint64_t cuda_bytes{};
   bool vision = true;
   bool mtp = true;
+  // Select only mtp_* tensors for a standalone MTP plan. Shared target tensors
+  // (embedding, lm_head) are supplied by the caller separately.
+  bool mtp_only = false;
 };
 struct TensorPlacement {
   std::string name;
@@ -33,6 +36,7 @@ struct PlacementPlan {
   std::size_t tensor_count{};
   bool vision = true;
   bool mtp = true;
+  bool mtp_only = false;
 };
 // Whole-block CUDA suffix, ROCm prefix. Every enabled tensor has precisely
 // one owner. Errors if no complete placement fits; no SSD/CPU fallback.

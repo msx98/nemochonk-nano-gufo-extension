@@ -1,0 +1,14 @@
+Vision real-checkpoint test (ROCm) passed on rocbox:
+
+$ ssh rocbox 'cd /app/gufo/extensions/nemochonk && build/vision/vision-test /home/slow/files/NemoChonk /app/gufo/extensions/nemochonk/build ROCM'
+preprocess and placeholder tests passed
+vision tower lazy load and encode passed: bytes=3339231232 embeddings=27648 abs_sum=1846.8 max_delta=0
+
+Live end-to-end image request attempt:
+- main binary timestamp: 2026-12-18 04:43:54 UTC (newer than current extension sources)
+- no extension source newer than binary; kernel libs built at 04:40
+- launched dedicated native server on 127.0.0.1:18209 with:
+  /app/gufo/gufo-runtime.sh serve llm --model /home/slow/files/NemoChonk --context 16384 --sessions 1 --speculative off --cache-ram-bytes 1073741824 --cache-disk /home/models/rocbox/cache/gufo-nemochonk-vision-e2e --cache-disk-bytes 1073741824 --served-model-name NemoChonk-Nano --host 127.0.0.1 --port 18209
+- /ready stayed HTTP 503 (Loading weights, progress 0.05) after 03:20 elapsed; RSS ~43.9 GiB, rchar=28174626449 bytes, nvidia-smi 13302 MiB used.
+- stopped per manager instruction to release RAM/GPU for T4 disk-cache e2e. No server process remains; host available ~51 GiB, CUDA free ~16026 MiB.
+- remaining blocker: full native model load (~44+ GiB checkpoint read) takes >3 minutes on this host and must run when no other worker needs GPU/RAM.
