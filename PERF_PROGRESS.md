@@ -1,6 +1,6 @@
 # NemoChonk performance progress
 
-Updated 2026-12-18. Baseline commit **9edd947**; current master **67f3bca** with the integrated candidate still uncommitted pending full-model GPU acceptance. The direct integration follow-up below supersedes the historical worker status and blockers.
+Updated 2026-12-18. Baseline commit **9edd947**; current master includes the integrated optimization commits through **f215861** plus the disk-only cache slot-lifetime fix. Full-model GPU acceptance passed with the canonical `--cache-ram-bytes off --cache-disk-bytes 1073741824` configuration; see the latest validation section below. Earlier sections record historical worker status and blockers.
 
 ## Acceptance targets (PERFORMANCE_PLAN.md)
 
@@ -11,7 +11,7 @@ Updated 2026-12-18. Baseline commit **9edd947**; current master **67f3bca** with
 | Decode TG 128+ | 7.16 t/s | >= 10 t/s | >= 15 t/s |
 | MTP net TG | 6.47 t/s | demonstrably > MTP off | — |
 
-Full-model benchmark is now running after the user authorized eviction of the Qwen workload; no post-baseline throughput or full-model parity results yet.
+Full-model GPU qualification and the canonical 1 GiB disk-only cache benchmark are complete; see the latest validation section at the end of this file.
 
 ## Historical integration status before direct follow-up
 
@@ -122,3 +122,37 @@ Delegated in parallel (worktrees under /app/gufo/worktrees, branches perf/ext-*)
 - ext-sparse: long-context sparse attention/index/topk kernels.
 - ext-dense: dense GEMM path (transposed layout/Gemv compatibility, hipBLASLt, activation reuse).
 - ext-gdp: GDP/conv/norm and further grouped-MoE kernel tuning.
+
+## Final integrated benchmark and disk-only cache fix — 2026-12-18
+
+Production configuration check (`context=131072`, `--cache-ram-bytes off
+--cache-disk-bytes 1073741824`, `NEMOCHONK_PREFILL_BATCH=1024`):
+
+- Previous failure `a RAM cache budget of 536870912 bytes is too small for its
+  backing` came from NemoChonk not opting into main Gufo's bounded-staging
+  `cache::Capabilities::inline_disk_capture`. Enabled `inline_disk_capture` in
+  `EmptyAdapter::GetCapabilities()` and freed the temporary full-snapshot
+  `capture_cache_` after capture/restore.
+- Fixed repeated `capture_failed reason=invalid cache v2 manifest` on generated
+  frontier captures: async frontier capture acquired a cache slot after the
+  request lease destroyed its `ForwardSession`, so the adapter reported zero
+  valid rows against a nonempty snapshot. Moved the `ForwardSession` and saved
+  logits into the persistent cache slot (`EmptySlot`) so checkpoint state
+  survives across request leases; `EmptyAdapter::Invalidate` resets idle slots.
+- Full-model run `nemochonk-perf-20261218-123655`
+  (`research/perf/profile-integrated-final-disk1g.log`):
+  - off: PP64 112.21, PP512 270.36, PP2048 391.36, PP8192 398.78 tok/s;
+    decode 18.66 tok/s (128 generated). Disk cache check passed:
+    `reuse=disk`, `cached_tokens=2052`, `published_bytes=724762648`,
+    `output_match=true`.
+  - mtp: PP64 119.65, PP512 365.65, PP2048 362.08, PP8192 392.66 tok/s;
+    decode 22.72 tok/s (128 generated, drafts 106/accepted 92, output parity).
+    Disk cache check passed: `reuse=disk`, `cached_tokens=2052`,
+    `published_bytes=811294808`, `output_match=true`.
+  - Residency: ROCm off 42,306 MiB / MTP 44,097 MiB; CUDA 13,070 MiB both.
+  - Early-slot probe published both prompt (`tokens=64`) and generated-frontier
+    (`tokens=68`) checkpoints; restored checkpoint and captured frontier again
+    with no validation failures (`research/perf/slot-test-server.log` was
+    removed after verification; evidence summarized here).
+  - All acceptance targets passed: PP2048 >= 200 tok/s, TG >= 15 tok/s,
+    MTP net decode > MTP off, and both disk-cache checks `ok=true`.
