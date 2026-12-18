@@ -398,6 +398,76 @@ struct ForwardSession::Impl {
     model.GpuFor(from).Download(S(from).residual,boundary);
     model.GpuFor(to).Upload(S(to).residual,boundary);
   }
+  std::size_t SnapshotBytes() const {
+    std::size_t total=16;
+    for(const auto& state:states) {
+      if(state.gdp.owner) {
+        total+=state.history_q.size+state.history_k.size+state.history_v.size+state.gdp.size;
+      } else {
+        total+=state.kv.size+state.index.size;
+      }
+    }
+    return total;
+  }
+  void CaptureSnapshot(std::uint8_t* data,std::size_t size) {
+    auto& model=*parent->impl_;
+    std::scoped_lock lock(model.mutex);
+    const auto expected=SnapshotBytes();
+    Require(size==expected,"snapshot buffer size mismatch");
+    for(const auto& g:model.gpu)if(g)g->Sync();
+    const std::uint64_t position=pos;
+    const std::uint64_t total=expected;
+    std::memcpy(data,&position,8);
+    std::memcpy(data+8,&total,8);
+    std::size_t offset=16;
+    for(std::size_t i=0;i<states.size();++i) {
+      auto& state=states[i];
+      const auto& gpu=model.GpuFor(model.layers[i].device);
+      const auto copy=[&](const Buffer& buffer) {
+        Require(buffer.owner && buffer.size<=size-offset,"snapshot overflow");
+        gpu.Download(buffer,std::span<std::uint8_t>(data+offset,buffer.size));
+        offset+=buffer.size;
+      };
+      if(state.gdp.owner) {
+        copy(state.history_q);copy(state.history_k);copy(state.history_v);copy(state.gdp);
+      } else {
+        copy(state.kv);copy(state.index);
+      }
+    }
+    Require(offset==size,"snapshot incomplete");
+  }
+  void RestoreSnapshot(const std::uint8_t* data,std::size_t size) {
+    auto& model=*parent->impl_;
+    std::scoped_lock lock(model.mutex);
+    auto& c=model.c;
+    std::uint64_t restored_position{};
+    std::uint64_t total{};
+    Require(size>=16,"snapshot too small");
+    std::memcpy(&restored_position,data,8);
+    std::memcpy(&total,data+8,8);
+    Require(total==size && size==SnapshotBytes(),"invalid snapshot header");
+    Require(restored_position<=model.options.context,"snapshot position outside context");
+    std::size_t offset=16;
+    for(std::size_t i=0;i<states.size();++i) {
+      auto& state=states[i];
+      const auto& gpu=model.GpuFor(model.layers[i].device);
+      const auto copy=[&](const Buffer& buffer) {
+        Require(buffer.owner && buffer.size<=size-offset,"snapshot overflow");
+        gpu.Upload(buffer,std::span<const std::uint8_t>(data+offset,buffer.size));
+        offset+=buffer.size;
+      };
+      if(state.gdp.owner) {
+        copy(state.history_q);copy(state.history_k);copy(state.history_v);copy(state.gdp);
+      } else {
+        copy(state.kv);copy(state.index);
+      }
+    }
+    Require(offset==size,"snapshot incomplete");
+    for(const auto& g:model.gpu)if(g)g->Sync();
+    pos=static_cast<std::size_t>(restored_position);
+    valid=true;
+    (void)c;
+  }
   void Reset() {
     auto& model=*parent->impl_;
     valid=false;
@@ -473,5 +543,17 @@ std::vector<float> ForwardSession::Prefill(std::span<const std::uint32_t> tokens
   return logits;
 }
 std::size_t ForwardSession::position() const noexcept{return impl_->pos;}
+std::size_t ForwardSession::SnapshotBytes() const {return impl_->SnapshotBytes();}
+void ForwardSession::CaptureSnapshot(std::span<std::uint8_t> output) {
+  Require(output.size()==impl_->SnapshotBytes(),"snapshot span size mismatch");
+  impl_->CaptureSnapshot(output.data(),output.size());
+}
+void ForwardSession::RestoreSnapshot(std::span<const std::uint8_t> input) {
+  impl_->RestoreSnapshot(input.data(),input.size());
+}
+std::size_t ForwardModel::SnapshotBytes() const {
+  const auto state=StateBytes();
+  return 16+state.rocm+state.cuda;
+}
 void ForwardSession::Reset(){std::scoped_lock lock(impl_->parent->impl_->mutex);impl_->Reset();}
 }  // namespace nemochonk

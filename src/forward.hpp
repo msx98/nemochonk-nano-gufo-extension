@@ -33,6 +33,9 @@ class ForwardSession {
   std::vector<float> Advance(std::uint32_t token, bool logits = true);
   std::vector<float> Prefill(std::span<const std::uint32_t> tokens);
   std::size_t position() const noexcept;
+  std::size_t SnapshotBytes() const;
+  void CaptureSnapshot(std::span<std::uint8_t> output);
+  void RestoreSnapshot(std::span<const std::uint8_t> input);
   void Reset();
  private:
   friend class ForwardModel;
@@ -48,6 +51,7 @@ class ForwardModel : public std::enable_shared_from_this<ForwardModel> {
   const PlacementPlan& placement() const;
   std::size_t context() const;
   StateFootprint StateBytes() const;
+  std::size_t SnapshotBytes() const;
   std::unique_ptr<ForwardSession> NewSession();
  private:
   friend class ForwardSession;
