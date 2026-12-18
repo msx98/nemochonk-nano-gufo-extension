@@ -1,0 +1,8 @@
+INFO allocated real-shape weights E=512 L=768 D=4096 in 0.0945897 s
+BENCH B=1 topk=10 E=512 L=768 D=4096 mxfp8=1 median_ms=1.13586 useful_gflops=110.778
+BENCH B=16 topk=10 E=512 L=768 D=4096 mxfp8=1 median_ms=11.6584 useful_gflops=172.688
+BENCH B=64 topk=10 E=512 L=768 D=4096 mxfp8=1 median_ms=28.5659 useful_gflops=281.912
+BENCH B=256 topk=10 E=512 L=768 D=4096 mxfp8=1 median_ms=39.3366 useful_gflops=818.887
+BENCH B=512 topk=10 E=512 L=768 D=4096 mxfp8=1 median_ms=41.5093 useful_gflops=1552.05
+BENCH B=1024 topk=10 E=512 L=768 D=4096 mxfp8=1 median_ms=54.6468 useful_gflops=2357.85
+ALL GROUPED MOE MICROBENCH TESTS COMPLETED

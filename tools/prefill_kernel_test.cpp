@@ -349,6 +349,51 @@ void TestWide() {
   std::cout << "PASS wide_read/wide_write batch exact\n";
 }
 
+void TestReadNorm() {
+  for (int W : {40, 3072}) {
+    constexpr int S = 3, B = 3;
+    std::mt19937 rng(199 + W);
+    std::uniform_real_distribution<float> dist(-1.f, 1.f);
+    std::vector<std::uint16_t> reader(S), weight(W);
+    for (auto& v : reader) v = Bf16Bits(dist(rng));
+    for (auto& v : weight) v = Bf16Bits(0.5f + 0.5f * dist(rng));
+    std::vector<float> res(std::size_t(B) * S * W);
+    for (auto& v : res) v = dist(rng);
+    DeviceBuffer dres(res.size() * 4), dread(S * 2), dw(W * 2), dout(std::size_t(B) * W * 4);
+    dres.Upload(res.data(), res.size() * 4);
+    dread.Upload(reader.data(), reader.size() * 2);
+    dw.Upload(weight.data(), weight.size() * 2);
+    Run(Op::kReadNorm, {dres.ptr, dread.ptr, dw.ptr, dout.ptr}, {W, S, B}, {1e-5f});
+    std::vector<float> got(std::size_t(B) * W), expected(got.size());
+    dout.Download(got.data(), got.size() * 4);
+    auto bf = [](std::uint16_t bits) {
+      std::uint32_t u = std::uint32_t(bits) << 16;
+      float f{};
+      std::memcpy(&f, &u, 4);
+      return f;
+    };
+    std::vector<float> rw(S);
+    for (int s = 0; s < S; ++s) rw[s] = 1.f / (1.f + std::exp(-bf(reader[s])));
+    for (int t = 0; t < B; ++t) {
+      std::vector<float> x(W);
+      double ss = 0.0;
+      for (int i = 0; i < W; ++i) {
+        float acc = 0.f;
+        for (int s_id = 0; s_id < S; ++s_id)
+          acc += res[(std::size_t(t) * S + s_id) * W + i] * rw[s_id];
+        x[i] = acc;
+        ss += double(acc) * double(acc);
+      }
+      const float inv = 1.f / std::sqrt(float(ss / W) + 1e-5f);
+      for (int i = 0; i < W; ++i)
+        expected[std::size_t(t) * W + i] = x[i] * inv * bf(weight[i]);
+    }
+    if (MaxDiff(got, expected) > 1e-4f)
+      throw std::runtime_error("read_norm mismatch width=" + std::to_string(W));
+  }
+  std::cout << "PASS read_norm vector and scalar paths\n";
+}
+
 void TestRoute() {
   constexpr int B = 4, E = 512, A = 10;
   std::mt19937 rng(7);
@@ -405,37 +450,59 @@ void TestArgmax() {
 }
 
 void TestNorm() {
-  constexpr int B = 5, W = 128;
-  std::mt19937 rng(55);
-  std::uniform_real_distribution<float> dist(-1.f, 1.f);
-  std::vector<float> x(B * W), weight(W), bias(W);
-  for (auto& value : x) value = dist(rng);
-  for (auto& value : weight) value = Bf16(dist(rng));
-  for (auto& value : bias) value = Bf16(dist(rng));
-  std::vector<std::uint16_t> wb(W), bb(W);
-  for (int i = 0; i < W; ++i) {
-    wb[i] = Bf16Bits(weight[i]);
-    bb[i] = Bf16Bits(bias[i]);
-  }
-  DeviceBuffer dx(x.size() * 4), dy(x.size() * 4), dw(W * 2), db(W * 2);
-  dx.Upload(x.data(), x.size() * 4);
-  dw.Upload(wb.data(), wb.size() * 2);
-  db.Upload(bb.data(), bb.size() * 2);
-  for (int kind : {0, 1}) {
-    std::vector<float> batch(B * W), single(B * W);
-    Run(Op::kNorm, {dx.ptr, dy.ptr, dw.ptr, kind == 1 ? db.ptr : nullptr},
-        {W, B, kind, 1}, {1e-5f});
-    dy.Download(batch.data(), batch.size() * 4);
-    for (int t = 0; t < B; ++t) {
-      DeviceBuffer sx(W * 4), sy(W * 4);
-      sx.Upload(&x[std::size_t(t) * W], W * 4);
-      Run(Op::kNorm, {sx.ptr, sy.ptr, dw.ptr, kind == 1 ? db.ptr : nullptr},
-          {W, 1, kind}, {1e-5f});
-      sy.Download(&single[std::size_t(t) * W], W * 4);
+  for (int W : {128, 3072}) {
+    const int B = W == 128 ? 5 : 2;
+    std::mt19937 rng(55 + W);
+    std::uniform_real_distribution<float> dist(-1.f, 1.f);
+    std::vector<float> x(B * W), weight(W), bias(W);
+    for (auto& value : x) value = dist(rng);
+    for (auto& value : weight) value = Bf16(dist(rng));
+    for (auto& value : bias) value = Bf16(dist(rng));
+    std::vector<std::uint16_t> wb(W), bb(W);
+    for (int i = 0; i < W; ++i) {
+      wb[i] = Bf16Bits(weight[i]);
+      bb[i] = Bf16Bits(bias[i]);
     }
-    if (MaxDiff(batch, single) != 0.f) throw std::runtime_error("norm mismatch");
+    DeviceBuffer dx(x.size() * 4), dy(x.size() * 4), dw(W * 2), db(W * 2);
+    dx.Upload(x.data(), x.size() * 4);
+    dw.Upload(wb.data(), wb.size() * 2);
+    db.Upload(bb.data(), bb.size() * 2);
+    for (int kind : {0, 1, 2}) {
+      std::vector<float> batch(B * W), single(B * W), expected(B * W);
+      Run(Op::kNorm, {dx.ptr, dy.ptr, dw.ptr, kind == 1 ? db.ptr : nullptr},
+          {W, B, kind, 1}, {1e-5f});
+      dy.Download(batch.data(), batch.size() * 4);
+      for (int t = 0; t < B; ++t) {
+        DeviceBuffer sx(W * 4), sy(W * 4);
+        sx.Upload(&x[std::size_t(t) * W], W * 4);
+        Run(Op::kNorm, {sx.ptr, sy.ptr, dw.ptr, kind == 1 ? db.ptr : nullptr},
+            {W, 1, kind}, {1e-5f});
+        sy.Download(&single[std::size_t(t) * W], W * 4);
+        double sum = 0.0, ss = 0.0;
+        for (int i = 0; i < W; ++i) {
+          const double v = x[std::size_t(t) * W + i];
+          sum += v;
+          ss += v * v;
+        }
+        const float mean = kind == 1 ? float(sum / W) : 0.f;
+        const float inv = kind == 2
+            ? 1.f / std::sqrt(float(ss) + 1e-5f)
+            : 1.f / std::sqrt(std::max(0.f, float(ss / W) -
+                (kind == 1 ? mean * mean : 0.f)) + 1e-5f);
+        for (int i = 0; i < W; ++i) {
+          float v = (x[std::size_t(t) * W + i] - (kind == 1 ? mean : 0.f)) * inv;
+          v *= weight[i];
+          if (kind == 1) v += bias[i];
+          expected[std::size_t(t) * W + i] = v;
+        }
+      }
+      if (MaxDiff(batch, single) != 0.f) throw std::runtime_error("norm mismatch");
+      if (MaxDiff(batch, expected) > 5e-5f)
+        throw std::runtime_error("norm reference mismatch width=" + std::to_string(W) +
+                                 " kind=" + std::to_string(kind));
+    }
   }
-  std::cout << "PASS norm batch shared affine exact\n";
+  std::cout << "PASS norm batch shared affine and reference (rms/layernorm/l2)\n";
 }
 
 void TestQuant() {
@@ -486,6 +553,7 @@ int main() {
     TestGemvTransposed(16384, 256, true);
     TestGemvTransposed(131072, 32, false);
     TestWide();
+    TestReadNorm();
     TestRoute();
     TestArgmax();
     TestNorm();

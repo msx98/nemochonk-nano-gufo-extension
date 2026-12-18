@@ -135,15 +135,23 @@ __global__ void wide_read(Call a) {
 __global__ void wide_write(Call a) {
   const int width=a.n[0], streams=a.n[1], batch=a.n[2]>0?a.n[2]:1;
   if((width&3)==0) {
+    __shared__ float coeff[2];
     const int b=blockIdx.z,s=blockIdx.y;
-    const int col=int(blockIdx.x*blockDim.x+threadIdx.x)*4;
-    if(b>=batch||s>=streams||col>=width)return;
-    const float w=2.f*sigmoid(bf16(P<uint16_t>(a,2)[s]));
-    const float r=1.f-a.f[0]*sigmoid(-bf16(P<uint16_t>(a,3)[s]));
-    auto* out=reinterpret_cast<float4*>(P<float>(a,0)+((size_t(b)*streams+s)*width+col));
-    const auto* upd=reinterpret_cast<const float4*>(P<float>(a,1)+size_t(b)*width+col);
-    const float4 o=*out,u=*upd;
-    *out=float4{r*o.x+w*u.x,r*o.y+w*u.y,r*o.z+w*u.z,r*o.w+w*u.w};
+    if(b>=batch||s>=streams)return;
+    if(threadIdx.x==0) {
+      coeff[0]=2.f*sigmoid(bf16(P<uint16_t>(a,2)[s]));
+      coeff[1]=1.f-a.f[0]*sigmoid(-bf16(P<uint16_t>(a,3)[s]));
+    }
+    __syncthreads();
+    const float w=coeff[0],r=coeff[1];
+    const int vectors=width/4;
+    const int stride=gridDim.x*blockDim.x;
+    for(int v=blockIdx.x*blockDim.x+threadIdx.x;v<vectors;v+=stride) {
+      auto* out=reinterpret_cast<float4*>(P<float>(a,0)+((size_t(b)*streams+s)*width+v*4));
+      const auto* upd=reinterpret_cast<const float4*>(P<float>(a,1)+size_t(b)*width+v*4);
+      const float4 o=*out,u=*upd;
+      *out=float4{r*o.x+w*u.x,r*o.y+w*u.y,r*o.z+w*u.z,r*o.w+w*u.w};
+    }
     return;
   }
   int i=blockIdx.x*blockDim.x+threadIdx.x;
@@ -154,6 +162,47 @@ __global__ void wide_write(Call a) {
   const float r=1.f-a.f[0]*sigmoid(-bf16(P<uint16_t>(a,3)[s]));
   P<float>(a,0)[i]=r*P<float>(a,0)[i]+w*P<float>(a,1)[b*width+col];
 }
+__device__ float warp_sum_all(float v) {
+#if defined(__HIPCC__)
+  constexpr unsigned long long shfl_mask=~0ull;
+#else
+  constexpr unsigned shfl_mask=0xffffffffu;
+#endif
+  #pragma unroll
+  for(int off=16;off>0;off>>=1)v+=__shfl_down_sync(shfl_mask,v,off,32);
+  return __shfl_sync(shfl_mask,v,0,32);
+}
+__device__ float warp_sum_fast(float v) {
+#if defined(__HIPCC__)
+  constexpr unsigned long long shfl_mask=~0ull;
+#else
+  constexpr unsigned shfl_mask=0xffffffffu;
+#endif
+  #pragma unroll
+  for(int off=16;off>0;off>>=1)v+=__shfl_down_sync(shfl_mask,v,off,32);
+  return v;
+}
+__device__ float block_sum_fast(float v,float* shared) {
+  const int lane=threadIdx.x&31,warp=threadIdx.x>>5;
+  v=warp_sum_fast(v);
+  if(lane==0)shared[warp]=v;
+  __syncthreads();
+  float total=0.f;
+  const int warps=blockDim.x>>5;
+  for(int w=0;w<warps;++w)total+=shared[w];
+  return total;
+}
+__device__ void block_sum2_fast(float& x,float& y,float* sx,float* sy) {
+  const int lane=threadIdx.x&31,warp=threadIdx.x>>5;
+  x=warp_sum_fast(x);
+  y=warp_sum_fast(y);
+  if(lane==0) {sx[warp]=x;sy[warp]=y;}
+  __syncthreads();
+  float tx=0.f,ty=0.f;
+  const int warps=blockDim.x>>5;
+  for(int w=0;w<warps;++w) {tx+=sx[w];ty+=sy[w];}
+  x=tx;y=ty;
+}
 __global__ void read_norm(Call a) {
   const int width=a.n[0],streams=a.n[1],batch=a.n[2]>0?a.n[2]:1;
   const int b=blockIdx.x;
@@ -163,16 +212,46 @@ __global__ void read_norm(Call a) {
   const auto* reader=P<uint16_t>(a,1);
   const auto* weight=P<uint16_t>(a,2);
   auto* out=P<float>(a,3);
-  __shared__ float tmp[T];
-  float rw[8];
+  __shared__ float s_rw[8];
+  __shared__ float s_red[8];
   const bool fast=streams<=8;
-  if(fast)for(int s=0;s<streams;++s)rw[s]=sigmoid(bf16(reader[s]));
+  if(fast&&threadIdx.x<streams)s_rw[threadIdx.x]=sigmoid(bf16(reader[threadIdx.x]));
+  __syncthreads();
+  const bool vec=fast&&(width&3)==0&&
+      ((reinterpret_cast<std::uintptr_t>(res)|reinterpret_cast<std::uintptr_t>(out))&15u)==0;
+  const int bd=blockDim.x;
   float ss=0.f;
-  for(int i=threadIdx.x;i<width;i+=T) {
+  if(vec) {
+    const int vectors=width/4;
+    auto* sxv=reinterpret_cast<float4*>(sx);
+    for(int v=threadIdx.x;v<vectors;v+=bd) {
+      float4 acc={0.f,0.f,0.f,0.f};
+      for(int s=0;s<streams;++s) {
+        const float rw=s_rw[s];
+        const auto* src=reinterpret_cast<const float4*>(res+(size_t(b)*streams+s)*width+v*4);
+        const float4 x=*src;
+        acc.x=fmaf(x.x,rw,acc.x);acc.y=fmaf(x.y,rw,acc.y);
+        acc.z=fmaf(x.z,rw,acc.z);acc.w=fmaf(x.w,rw,acc.w);
+      }
+      sxv[v]=acc;
+      ss=fmaf(acc.x,acc.x,ss);ss=fmaf(acc.y,acc.y,ss);
+      ss=fmaf(acc.z,acc.z,ss);ss=fmaf(acc.w,acc.w,ss);
+    }
+    const float inv=rsqrtf(block_sum_fast(ss,s_red)/width+a.f[0]);
+    for(int v=threadIdx.x;v<vectors;v+=bd) {
+      const float4 x=sxv[v];
+      const int col=v*4;
+      auto* dst=reinterpret_cast<float4*>(out+size_t(b)*width+col);
+      *dst=float4{x.x*inv*bf16(weight[col]),x.y*inv*bf16(weight[col+1]),
+                  x.z*inv*bf16(weight[col+2]),x.w*inv*bf16(weight[col+3])};
+    }
+    return;
+  }
+  for(int i=threadIdx.x;i<width;i+=bd) {
     float x=0.f;
     if(fast) {
       for(int s=0;s<streams;++s)
-        x=fmaf(res[(size_t(b)*streams+s)*width+i],rw[s],x);
+        x=fmaf(res[(size_t(b)*streams+s)*width+i],s_rw[s],x);
     } else {
       for(int s=0;s<streams;++s)
         x+=res[(size_t(b)*streams+s)*width+i]*sigmoid(bf16(reader[s]));
@@ -180,29 +259,151 @@ __global__ void read_norm(Call a) {
     sx[i]=x;
     ss=fmaf(x,x,ss);
   }
-  const float inv=rsqrtf(sum(ss,tmp)/width+a.f[0]);
-  for(int i=threadIdx.x;i<width;i+=T)
+  const float inv=rsqrtf(block_sum_fast(ss,s_red)/width+a.f[0]);
+  for(int i=threadIdx.x;i<width;i+=bd)
     out[size_t(b)*width+i]=sx[i]*inv*bf16(weight[i]);
 }
+__global__ void norm_warp(Call a) {
+  const int size=a.n[0], kind=a.n[2], groups=a.n[1];
+  const int warp=(threadIdx.x>>5)+(blockIdx.x*(blockDim.x>>5));
+  if(warp>=groups)return;
+  const int lane=threadIdx.x&31;
+  const bool shared=a.n[3]!=0;
+  const auto* in=P<float>(a,0)+size_t(warp)*size;
+  auto* out=P<float>(a,1)+size_t(warp)*size;
+  const int vectors=size/4;
+  const auto* inv4=reinterpret_cast<const float4*>(in);
+  auto* out4=reinterpret_cast<float4*>(out);
+  float4 vals[8];
+  const int iters=(vectors+31)>>5;
+  const bool cached=iters<=8;
+  float m=0.f,ss=0.f;
+  if(cached) {
+    #pragma unroll
+    for(int k=0;k<8;++k) {
+      if(k<iters) {
+        const int v=lane+k*32;
+        if(v<vectors) {
+          const float4 x=inv4[v];
+          vals[k]=x;
+          m+=x.x+x.y+x.z+x.w;
+          ss=fmaf(x.x,x.x,ss);ss=fmaf(x.y,x.y,ss);
+          ss=fmaf(x.z,x.z,ss);ss=fmaf(x.w,x.w,ss);
+        }
+      }
+    }
+  } else {
+    for(int v=lane;v<vectors;v+=32) {
+      const float4 x=inv4[v];
+      m+=x.x+x.y+x.z+x.w;
+      ss=fmaf(x.x,x.x,ss);ss=fmaf(x.y,x.y,ss);
+      ss=fmaf(x.z,x.z,ss);ss=fmaf(x.w,x.w,ss);
+    }
+  }
+  m=warp_sum_all(m);
+  ss=warp_sum_all(ss);
+  const float mean=kind==1?m/size:0.f;
+  const float inv=kind==2 ? rsqrtf(ss+a.f[0]) :
+      rsqrtf(fmaxf(0.f,ss/size-(kind==1?mean*mean:0.f))+a.f[0]);
+  const auto* wp=P<uint16_t>(a,2);
+  const auto* bp=P<uint16_t>(a,3);
+  const size_t aw=shared?0u:size_t(warp)*size;
+  if(cached) {
+    #pragma unroll
+    for(int k=0;k<8;++k) {
+      if(k<iters) {
+        const int v=lane+k*32;
+        if(v<vectors) {
+          const float4 s0=vals[k];
+          const int col=v*4;
+          float4 r;
+          r.x=(s0.x-(kind==1?mean:0.f))*inv;
+          r.y=(s0.y-(kind==1?mean:0.f))*inv;
+          r.z=(s0.z-(kind==1?mean:0.f))*inv;
+          r.w=(s0.w-(kind==1?mean:0.f))*inv;
+          if(wp) {
+            const uint16_t* wq=wp+aw+col;
+            r.x*=bf16(wq[0]);r.y*=bf16(wq[1]);r.z*=bf16(wq[2]);r.w*=bf16(wq[3]);
+          }
+          if(bp) {
+            const uint16_t* bq=bp+aw+col;
+            r.x+=bf16(bq[0]);r.y+=bf16(bq[1]);r.z+=bf16(bq[2]);r.w+=bf16(bq[3]);
+          }
+          out4[v]=r;
+        }
+      }
+    }
+  } else {
+    for(int v=lane;v<vectors;v+=32) {
+      const float4 s0=inv4[v];
+      const int col=v*4;
+      float4 r;
+      r.x=(s0.x-(kind==1?mean:0.f))*inv;
+      r.y=(s0.y-(kind==1?mean:0.f))*inv;
+      r.z=(s0.z-(kind==1?mean:0.f))*inv;
+      r.w=(s0.w-(kind==1?mean:0.f))*inv;
+      if(wp) {
+        const uint16_t* wq=wp+aw+col;
+        r.x*=bf16(wq[0]);r.y*=bf16(wq[1]);r.z*=bf16(wq[2]);r.w*=bf16(wq[3]);
+      }
+      if(bp) {
+        const uint16_t* bq=bp+aw+col;
+        r.x+=bf16(bq[0]);r.y+=bf16(bq[1]);r.z+=bf16(bq[2]);r.w+=bf16(bq[3]);
+      }
+      out4[v]=r;
+    }
+  }
+}
 __global__ void norm(Call a) {
-  // kind 0: RMS with optional BF16 affine; kind 1: LayerNorm; kind 2: L2.
-  // n[1]=groups; n[3]!=0 broadcasts one affine weight/bias over all groups.
   const int size=a.n[0], kind=a.n[2], g=blockIdx.x;
   const bool shared=a.n[3]!=0;
   const auto* in=P<float>(a,0)+size_t(g)*size;
   auto* out=P<float>(a,1)+size_t(g)*size;
-  __shared__ float tmp[T];
-  float m=0, ss=0;
-  for(int i=threadIdx.x;i<size;i+=T) {m+=in[i];ss+=in[i]*in[i];}
-  m=sum(m,tmp)/size;
-  ss=sum(ss,tmp);
+  __shared__ float s_x[8],s_y[8];
+  const int tid=threadIdx.x, bd=blockDim.x;
+  const int iters=(size+bd-1)/bd;
+  const bool cached=iters<=16;
+  float vals[16];
+  float m=0.f,ss=0.f;
+  if(cached) {
+    #pragma unroll
+    for(int k=0;k<16;++k) {
+      if(k<iters) {
+        const int i=tid+k*bd;
+        if(i<size) {const float v=in[i];vals[k]=v;m+=v;ss=fmaf(v,v,ss);}
+      }
+    }
+  } else {
+    for(int i=tid;i<size;i+=bd) {const float v=in[i];m+=v;ss=fmaf(v,v,ss);}
+  }
+  if(kind==1) block_sum2_fast(m,ss,s_x,s_y);
+  else ss=block_sum_fast(ss,s_y);
+  const float mean=kind==1?m/size:0.f;
   const float inv=kind==2 ? rsqrtf(ss+a.f[0]) :
-      rsqrtf(fmaxf(0.f,ss/size-(kind==1?m*m:0.f))+a.f[0]);
-  for(int i=threadIdx.x;i<size;i+=T) {
-    float x=(in[i]-(kind==1?m:0.f))*inv;
-    if(a.p[2])x*=bf16(P<uint16_t>(a,2)[shared?i:size_t(g)*size+i]);
-    if(a.p[3])x+=bf16(P<uint16_t>(a,3)[shared?i:size_t(g)*size+i]);
-    out[i]=x;
+      rsqrtf(fmaxf(0.f,ss/size-(kind==1?mean*mean:0.f))+a.f[0]);
+  const auto* wp=P<uint16_t>(a,2);
+  const auto* bp=P<uint16_t>(a,3);
+  const size_t aw=shared?0u:size_t(g)*size;
+  if(cached) {
+    #pragma unroll
+    for(int k=0;k<16;++k) {
+      if(k<iters) {
+        const int i=tid+k*bd;
+        if(i<size) {
+          float x=(vals[k]-(kind==1?mean:0.f))*inv;
+          if(wp)x*=bf16(wp[aw+i]);
+          if(bp)x+=bf16(bp[aw+i]);
+          out[i]=x;
+        }
+      }
+    }
+  } else {
+    for(int i=tid;i<size;i+=bd) {
+      float x=(in[i]-(kind==1?mean:0.f))*inv;
+      if(wp)x*=bf16(wp[aw+i]);
+      if(bp)x+=bf16(bp[aw+i]);
+      out[i]=x;
+    }
   }
 }
 __global__ void gemv_scalar(Call a) {
@@ -628,7 +829,7 @@ __global__ void conv(Call a) {
   hist[taps-2]=x;
   P<float>(a,0)[i]=silu(y);
 }
-__global__ void conv_batch(Call a) {
+__global__ void conv_batch_fallback(Call a) {
   const int i=blockIdx.x*blockDim.x+threadIdx.x;
   const int width=a.n[0], taps=a.n[1], batch=a.n[2];
   if(i>=width)return;
@@ -647,79 +848,199 @@ __global__ void conv_batch(Call a) {
   }
   for(int j=0;j<taps-1;++j) hist[j]=h[j];
 }
-__device__ float warp_sum_all(float v) {
-#if defined(__HIPCC__)
-  constexpr unsigned long long shfl_mask = ~0ull;
-#else
-  constexpr unsigned shfl_mask = 0xffffffffu;
-#endif
-  for (int off = 16; off > 0; off >>= 1)
-    v += __shfl_down_sync(shfl_mask, v, off, 32);
-  return __shfl_sync(shfl_mask, v, 0, 32);
+constexpr int kConvTileCols = 32;
+constexpr int kConvTileBatch = 64;
+__global__ void conv_batch(Call a) {
+  const int width=a.n[0], batch=a.n[2];
+  const int cx=threadIdx.x&(kConvTileCols-1), ty=threadIdx.x>>5;
+  const int col=blockIdx.x*kConvTileCols+cx;
+  const int lane_rows=blockDim.x>>5;
+  auto* x=P<float>(a,0);
+  auto* w=P<uint16_t>(a,1);
+  auto* hist=P<float>(a,2);
+  __shared__ float s_raw[kConvTileCols][kConvTileBatch+3];
+  __shared__ float s_halo[kConvTileCols][3];
+  float w0=0.f,w1=0.f,w2=0.f,w3=0.f;
+  if(col<width) {
+    const uint16_t* wc=w+size_t(col)*4;
+    w0=bf16(wc[0]);w1=bf16(wc[1]);w2=bf16(wc[2]);w3=bf16(wc[3]);
+    if(ty==0) {
+      const float* hc=hist+size_t(col)*3;
+      s_halo[cx][0]=hc[0];s_halo[cx][1]=hc[1];s_halo[cx][2]=hc[2];
+    }
+  }
+  __syncthreads();
+  for(int b0=0;b0<batch;b0+=kConvTileBatch) {
+    const int bt=batch-b0<kConvTileBatch?batch-b0:kConvTileBatch;
+    if(col<width) {
+      if(ty==0) {
+        s_raw[cx][0]=s_halo[cx][0];
+        s_raw[cx][1]=s_halo[cx][1];
+        s_raw[cx][2]=s_halo[cx][2];
+      }
+      for(int t=ty;t<bt;t+=lane_rows)
+        s_raw[cx][3+t]=x[size_t(b0+t)*width+col];
+    }
+    __syncthreads();
+    if(col<width) {
+      for(int t=ty;t<bt;t+=lane_rows) {
+        const int base=3+t;
+        float y=s_raw[cx][base]*w3;
+        y=fmaf(s_raw[cx][base-3],w0,y);
+        y=fmaf(s_raw[cx][base-2],w1,y);
+        y=fmaf(s_raw[cx][base-1],w2,y);
+        x[size_t(b0+t)*width+col]=silu(y);
+      }
+      if(ty==0) {
+        const int shift=bt-3;
+        const int r0=shift,r1=shift+1,r2=shift+2;
+        const float h0=r0>=0?s_raw[cx][3+r0]:s_halo[cx][3+r0];
+        const float h1=r1>=0?s_raw[cx][3+r1]:s_halo[cx][3+r1];
+        const float h2=r2>=0?s_raw[cx][3+r2]:s_halo[cx][3+r2];
+        s_halo[cx][0]=h0;s_halo[cx][1]=h1;s_halo[cx][2]=h2;
+      }
+    }
+    __syncthreads();
+  }
+  if(col<width&&ty==0) {
+    float* hc=hist+size_t(col)*3;
+    hc[0]=s_halo[cx][0];hc[1]=s_halo[cx][1];hc[2]=s_halo[cx][2];
+  }
 }
+constexpr int kGdpVPerWarp=4;
+constexpr int kGdpKeepTile=1024;
 __global__ void gdp_chunk(Call a) {
   const int h=blockIdx.y;
   const int kd=a.n[0],vd=a.n[1],steps=a.n[2],heads=a.n[3],batch=a.n[4];
   const int tid=threadIdx.x;
   const int warp=tid>>5,lane=tid&31;
-  const int v=blockIdx.x*4+warp;
-  if(v>=vd)return;
+  const int warps=blockDim.x>>5;
+  const int vbase=(int(blockIdx.x)*warps+warp)*kGdpVPerWarp;
   const auto* q=P<float>(a,0);
   const auto* k=P<float>(a,1);
   const auto* value=P<float>(a,2);
   const auto* beta=P<float>(a,3);
   const auto* decay=P<float>(a,4);
   auto* mix=P<float>(a,5);
-  auto* state=P<float>(a,6)+(size_t(h)*vd+v)*kd;
+  auto* state=P<float>(a,6);
   const float log_a=-expf(bf16(P<uint16_t>(a,7)[h]));
   const float dt_bias=bf16(P<uint16_t>(a,8)[h]);
-  float s[4]={0.f,0.f,0.f,0.f};
+  __shared__ float s_keep[kGdpKeepTile];
+  float s[kGdpVPerWarp][4];
   #pragma unroll
-  for(int c=0;c<4;++c) {
-    const int d=lane+c*32;
-    if(d<kd) s[c]=state[d];
-  }
-  for(int b=0;b<batch;++b) {
-    const float z=decay[size_t(b)*heads+h]+dt_bias;
-    const float keep=expf(log_a*(z>20.f?z:log1pf(expf(z))));
-    #pragma unroll
-    for(int c=0;c<4;++c) s[c]*=keep;
-    const size_t kb=(size_t(b)*heads+h)*steps*kd;
-    const size_t vb=(size_t(b)*heads+h)*steps*vd;
-    const size_t bb=size_t(b)*heads*steps+size_t(h)*steps;
-    for(int j=0;j<steps;++j) {
-      float key[4]={0.f,0.f,0.f,0.f};
-      #pragma unroll
-      for(int c=0;c<4;++c) {
-        const int d=lane+c*32;
-        if(d<kd) key[c]=k[kb+size_t(j)*kd+d];
-      }
-      float dot=0.f;
-      #pragma unroll
-      for(int c=0;c<4;++c) dot=fmaf(s[c],key[c],dot);
-      const float prior=warp_sum_all(dot);
-      const float bs=sigmoid(beta[bb+j]);
-      const float delta=bs*(value[vb+size_t(j)*vd+v]-prior);
-      #pragma unroll
-      for(int c=0;c<4;++c) {
-        const int d=lane+c*32;
-        if(d<kd) s[c]=fmaf(delta,key[c],s[c]);
-      }
-    }
-    float dq=0.f;
-    const size_t qb=(size_t(b)*heads+h)*kd;
+  for(int vi=0;vi<kGdpVPerWarp;++vi) {
+    const int v=vbase+vi<vd?vbase+vi:vd-1;
+    const float* st=state+(size_t(h)*vd+v)*kd;
     #pragma unroll
     for(int c=0;c<4;++c) {
       const int d=lane+c*32;
-      if(d<kd) dq=fmaf(q[qb+d],s[c],dq);
+      s[vi][c]=d<kd?st[d]:0.f;
     }
-    const float y=warp_sum_all(dq)*rsqrtf(float(kd));
-    if(lane==0) mix[(size_t(b)*heads+h)*vd+v]=y;
+  }
+  for(int b0=0;b0<batch;b0+=kGdpKeepTile) {
+    const int tile=batch-b0<kGdpKeepTile?batch-b0:kGdpKeepTile;
+    for(int idx=tid;idx<tile;idx+=blockDim.x) {
+      const int b=b0+idx;
+      const float z=decay[size_t(b)*heads+h]+dt_bias;
+      s_keep[idx]=expf(log_a*(z>20.f?z:log1pf(expf(z))));
+    }
+    __syncthreads();
+    for(int bi=0;bi<tile;++bi) {
+      const int b=b0+bi;
+      const float keep=s_keep[bi];
+      #pragma unroll
+      for(int vi=0;vi<kGdpVPerWarp;++vi) {
+        #pragma unroll
+        for(int c=0;c<4;++c) s[vi][c]*=keep;
+      }
+      const size_t kb=(size_t(b)*heads+h)*steps*kd;
+      const size_t vb=(size_t(b)*heads+h)*steps*vd;
+      const size_t bb=size_t(b)*heads*steps+size_t(h)*steps;
+      for(int j=0;j<steps;++j) {
+        float key[4]={0.f,0.f,0.f,0.f};
+        #pragma unroll
+        for(int c=0;c<4;++c) {
+          const int d=lane+c*32;
+          if(d<kd) key[c]=k[kb+size_t(j)*kd+d];
+        }
+        float prior[kGdpVPerWarp];
+        #pragma unroll
+        for(int vi=0;vi<kGdpVPerWarp;++vi) {
+          float dot=0.f;
+          #pragma unroll
+          for(int c=0;c<4;++c) dot=fmaf(s[vi][c],key[c],dot);
+          prior[vi]=warp_sum_all(dot);
+        }
+        float vv[kGdpVPerWarp];
+        const float* vrow=value+vb+size_t(j)*vd;
+#if defined(__HIPCC__)
+        if(vbase+kGdpVPerWarp<=vd&&(reinterpret_cast<std::uintptr_t>(vrow)&15u)==0) {
+          const float4 v4=*reinterpret_cast<const float4*>(vrow+vbase);
+          vv[0]=v4.x;vv[1]=v4.y;vv[2]=v4.z;vv[3]=v4.w;
+        } else {
+          #pragma unroll
+          for(int vi=0;vi<kGdpVPerWarp;++vi) {
+            const int v=vbase+vi<vd?vbase+vi:vd-1;
+            vv[vi]=vrow[v];
+          }
+        }
+#else
+        #pragma unroll
+        for(int vi=0;vi<kGdpVPerWarp;++vi) {
+          const int v=vbase+vi<vd?vbase+vi:vd-1;
+          vv[vi]=vrow[v];
+        }
+#endif
+        float bs=0.f;
+        if(lane==0) bs=sigmoid(beta[bb+j]);
+#if defined(__HIPCC__)
+        bs=__shfl_sync(~0ull,bs,0,32);
+#else
+        bs=__shfl_sync(0xffffffffu,bs,0,32);
+#endif
+        #pragma unroll
+        for(int vi=0;vi<kGdpVPerWarp;++vi) {
+          const float delta=bs*(vv[vi]-prior[vi]);
+          #pragma unroll
+          for(int c=0;c<4;++c) s[vi][c]=fmaf(delta,key[c],s[vi][c]);
+        }
+      }
+      const size_t qb=(size_t(b)*heads+h)*kd;
+      float qv[4]={0.f,0.f,0.f,0.f};
+      #pragma unroll
+      for(int c=0;c<4;++c) {
+        const int d=lane+c*32;
+        if(d<kd) qv[c]=q[qb+d];
+      }
+      float dq[kGdpVPerWarp];
+      #pragma unroll
+      for(int vi=0;vi<kGdpVPerWarp;++vi) {
+        float acc=0.f;
+        #pragma unroll
+        for(int c=0;c<4;++c) acc=fmaf(qv[c],s[vi][c],acc);
+        dq[vi]=warp_sum_all(acc)*rsqrtf(float(kd));
+      }
+      if(lane==0) {
+        #pragma unroll
+        for(int vi=0;vi<kGdpVPerWarp;++vi) {
+          const int v=vbase+vi;
+          if(v<vd) mix[(size_t(b)*heads+h)*vd+v]=dq[vi];
+        }
+      }
+    }
+    __syncthreads();
   }
   #pragma unroll
-  for(int c=0;c<4;++c) {
-    const int d=lane+c*32;
-    if(d<kd) state[d]=s[c];
+  for(int vi=0;vi<kGdpVPerWarp;++vi) {
+    const int v=vbase+vi;
+    if(v<vd) {
+      float* st=state+(size_t(h)*vd+v)*kd;
+      #pragma unroll
+      for(int c=0;c<4;++c) {
+        const int d=lane+c*32;
+        if(d<kd) st[d]=s[vi][c];
+      }
+    }
   }
 }
 __global__ void gated_rms(Call a) {
@@ -741,11 +1062,36 @@ __global__ void gated_rms_batch(Call a) {
   auto* x=P<float>(a,0)+off;
   const auto* gate=P<float>(a,1)+off;
   const auto* w=P<uint16_t>(a,2)+size_t(h)*width;
-  __shared__ float tmp[T];
-  float ss=0;
-  for(int i=threadIdx.x;i<width;i+=T) { x[i]*=silu(gate[i]); ss+=x[i]*x[i]; }
-  const float inv=rsqrtf(sum(ss,tmp)/width+a.f[0]);
-  for(int i=threadIdx.x;i<width;i+=T) x[i]*=inv*bf16(w[i]);
+  __shared__ float tmp[8];
+  const int tid=threadIdx.x,bd=blockDim.x;
+  const int iters=(width+bd-1)/bd;
+  float ss=0.f;
+  if(iters<=4) {
+    float vals[4];
+    #pragma unroll
+    for(int k=0;k<4;++k) {
+      if(k<iters) {
+        const int i=tid+k*bd;
+        if(i<width) {
+          const float v=x[i]*silu(gate[i]);
+          vals[k]=v;
+          ss=fmaf(v,v,ss);
+        }
+      }
+    }
+    const float inv=rsqrtf(block_sum_fast(ss,tmp)/width+a.f[0]);
+    #pragma unroll
+    for(int k=0;k<4;++k) {
+      if(k<iters) {
+        const int i=tid+k*bd;
+        if(i<width) x[i]=vals[k]*inv*bf16(w[i]);
+      }
+    }
+  } else {
+    for(int i=tid;i<width;i+=bd) { x[i]*=silu(gate[i]); ss=fmaf(x[i],x[i],ss); }
+    const float inv=rsqrtf(block_sum_fast(ss,tmp)/width+a.f[0]);
+    for(int i=tid;i<width;i+=bd) x[i]*=inv*bf16(w[i]);
+  }
 }
 __device__ void route_scalar_row(Call a) {
   const int experts=a.n[0], active=a.n[1], t=blockIdx.x;
@@ -1804,11 +2150,29 @@ extern "C" int nc_launch(int ordinal,int opcode,const Call* p) {
     case Op::kEmbed: embed<<<blocks(a.n[0]*a.n[1]),T>>>(a);break;
     case Op::kWideRead: wide_read<<<blocks(int64_t(a.n[0])*(a.n[2]>0?a.n[2]:1)),T>>>(a);break;
     case Op::kWideWrite:
-      if((a.n[0]&3)==0) wide_write<<<dim3(int((a.n[0]+T*4-1)/(T*4)),int(a.n[1]),int(a.n[2]>0?a.n[2]:1)),T>>>(a);
-      else wide_write<<<blocks(int64_t(a.n[0])*a.n[1]*(a.n[2]>0?a.n[2]:1)),T>>>(a);
+      if((a.n[0]&3)==0) {
+        const int vectors=int(a.n[0]/4);
+        const int gx=(vectors+T*4-1)/(T*4);
+        wide_write<<<dim3(gx>0?gx:1,int(a.n[1]),int(a.n[2]>0?a.n[2]:1)),T>>>(a);
+      } else wide_write<<<blocks(int64_t(a.n[0])*a.n[1]*(a.n[2]>0?a.n[2]:1)),T>>>(a);
       break;
-    case Op::kReadNorm: read_norm<<<int(a.n[2]>0?a.n[2]:1),T,size_t(a.n[0])*sizeof(float)>>>(a);break;
-    case Op::kNorm: norm<<<a.n[1],T>>>(a);break;
+    case Op::kReadNorm: {
+      const int nt=a.n[0]>=1024?256:T;
+      read_norm<<<int(a.n[2]>0?a.n[2]:1),nt,size_t(a.n[0])*sizeof(float)>>>(a);
+      break;
+    }
+    case Op::kNorm: {
+      const bool warp_path=(a.n[0]<=1024)&&((a.n[0]&3)==0)&&
+          ((reinterpret_cast<std::uintptr_t>(a.p[0])|reinterpret_cast<std::uintptr_t>(a.p[1]))&15u)==0;
+      if(warp_path) {
+        const int gw=int((a.n[1]+3)/4);
+        norm_warp<<<gw>0?gw:1,T>>>(a);
+      } else {
+        const int nt=a.n[0]<=256?T:256;
+        norm<<<a.n[1],nt>>>(a);
+      }
+      break;
+    }
     case Op::kGemv: {
       const bool vec = a.p[3]==nullptr && a.n[0]>0 && a.n[1]>0 && (a.n[1]&7)==0 &&
           (reinterpret_cast<std::uintptr_t>(a.p[0])&15u)==0;
@@ -1882,14 +2246,24 @@ extern "C" int nc_launch(int ordinal,int opcode,const Call* p) {
     case Op::kRelu2: relu<<<blocks(a.n[0]),T>>>(a);break;
     case Op::kAdd: add<<<blocks(a.n[0]),T>>>(a);break;
     case Op::kConv: conv<<<blocks(a.n[0]),T>>>(a);break;
-    case Op::kConvBatch: conv_batch<<<blocks(a.n[0]),T>>>(a);break;
+    case Op::kConvBatch:
+      if(a.n[1]==4) {
+        const int gx=int((a.n[0]+kConvTileCols-1)/kConvTileCols);
+        conv_batch<<<gx>0?gx:1,256>>>(a);
+      } else conv_batch_fallback<<<blocks(a.n[0]),T>>>(a);
+      break;
     case Op::kGdp: {
       Call b=a; b.n[4]=1;
-      gdp_chunk<<<dim3((int(a.n[1])+3)/4,a.n[3]),T>>>(b);break;
+      gdp_chunk<<<dim3((int(a.n[1])+kGdpVPerWarp*4-1)/(kGdpVPerWarp*4),a.n[3]),T>>>(b);break;
     }
-    case Op::kGdpChunk: gdp_chunk<<<dim3((int(a.n[1])+3)/4,a.n[3]),T>>>(a);break;
+    case Op::kGdpChunk:
+      gdp_chunk<<<dim3((int(a.n[1])+kGdpVPerWarp*4-1)/(kGdpVPerWarp*4),a.n[3]),T>>>(a);break;
     case Op::kGatedRms: gated_rms<<<a.n[1],T>>>(a);break;
-    case Op::kGatedRmsBatch: gated_rms_batch<<<dim3(a.n[1],a.n[2]),T>>>(a);break;
+    case Op::kGatedRmsBatch: {
+      const int nt=a.n[0]<=64?64:T;
+      gated_rms_batch<<<dim3(a.n[1],a.n[2]),nt>>>(a);
+      break;
+    }
     case Op::kRoute:
       if(a.n[0]<=0||a.n[1]<=0||a.n[1]>a.n[0])return -1;
       route_parallel<<<int(a.n[2]>0?a.n[2]:1),T>>>(a);break;

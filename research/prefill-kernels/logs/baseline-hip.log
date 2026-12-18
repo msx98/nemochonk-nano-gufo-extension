@@ -1,0 +1,29 @@
+START prefill_component_bench main
+START bench_gdp_recur
+BENCH gdp_recur_B1024_layer ms=10.1164 iters=10
+DONE bench_gdp_recur ms=10.1164
+START bench_conv_batch
+BENCH conv_batch_width3072_B1024 ms=0.3679 iters=10
+BENCH conv_batch_width9216_B1024 ms=0.6269 iters=10
+BENCH conv_batch_width4608_B1024 ms=0.3808 iters=10
+BENCH conv_batch_layer_total ms=1.3756
+DONE bench_conv_batch ms=1.3756
+START bench_gdp_norm
+BENCH gdp_norm_l2_q_24576x128 ms=0.1421 iters=20
+BENCH gdp_norm_l2_k_73728x128 ms=0.5527 iters=20
+BENCH gdp_norm_layer_total ms=0.6947
+DONE bench_gdp_norm ms=0.6947
+START bench_routed_norm
+BENCH routed_expert_norm_1024x768 ms=0.0216 iters=20
+DONE bench_routed_norm ms=0.0216
+START bench_gated_rms_batch
+BENCH gdp_gated_rms_batch_1024x24x64 ms=0.1166 iters=20
+DONE bench_gated_rms_batch ms=0.1166
+START bench_read_norm
+BENCH read_norm_1024x3072x3 ms=0.4107 iters=20
+DONE bench_read_norm ms=0.4107
+START bench_wide_write
+BENCH wide_write_1024x3072x3 ms=0.4151 iters=20
+DONE bench_wide_write ms=0.4151
+ALL PREFILL COMPONENT BENCH COMPLETED
+DONE prefill_component_bench main

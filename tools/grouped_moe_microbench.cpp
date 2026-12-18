@@ -439,7 +439,7 @@ void TestCorrectness(const std::string& name, int B, int topk, int E, int latent
   }
 }
 
-void BenchRealShape(int B, int iters) {
+void BenchRealShape(int B, int iters, bool mxfp8) {
   constexpr int topk = 10, E = 512, latent = 768, expert_dim = 4096;
   static DeviceWeights* cached = nullptr;
   static int cached_E = 0;
@@ -454,12 +454,12 @@ void BenchRealShape(int B, int iters) {
               << std::chrono::duration<double>(stop - start).count() << " s\n";
   }
   const auto rd = MakeRouteData(B, topk, E, latent, "uniform", 1234 + B);
-  const auto r = RunGrouped(*cached, rd, B, topk, latent, expert_dim, true, iters, true);
+  const auto r = RunGrouped(*cached, rd, B, topk, latent, expert_dim, mxfp8, iters, true);
   const int N = B * topk;
   const double flops = 4.0 * double(N) * double(latent) * double(expert_dim);
   const double gflops = flops / (r.ms * 1e6);
   std::cout << "BENCH B=" << B << " topk=" << topk << " E=" << E << " L=" << latent
-            << " D=" << expert_dim << " mxfp8=1 median_ms=" << r.ms
+            << " D=" << expert_dim << " mxfp8=" << int(mxfp8) << " median_ms=" << r.ms
             << " useful_gflops=" << gflops << "\n";
 }
 }  // namespace
@@ -486,7 +486,11 @@ int main(int argc, char** argv) {
       TestCorrectness("realshape", 64, 10, 16, 768, 4096, "skewed", true, true, 23);
     }
     if (do_bench) {
-      for (int B : {1, 16, 64, 256, 512, 1024}) BenchRealShape(B, 5);
+      std::vector<int> bench_bs = {1, 16, 64, 256, 512, 1024};
+      bool bench_mxfp8 = true;
+      if (argc > 2) bench_bs = {std::stoi(argv[2])};
+      if (argc > 3) bench_mxfp8 = std::stoi(argv[3]) != 0;
+      for (int B : bench_bs) BenchRealShape(B, 5, bench_mxfp8);
     }
     std::cout << "ALL GROUPED MOE MICROBENCH TESTS COMPLETED\n";
     CheckRuntime(RuntimeSynchronize(), "final sync");

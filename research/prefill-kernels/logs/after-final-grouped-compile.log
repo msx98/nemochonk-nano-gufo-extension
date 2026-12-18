@@ -1,0 +1,11 @@
+tools/grouped_moe_microbench.cpp: In destructor ‘{anonymous}::DeviceBuffer::~DeviceBuffer()’:
+tools/grouped_moe_microbench.cpp:69:52: warning: ignoring returned value of type ‘RuntimeError’ {aka ‘hipError_t’}, declared with attribute ‘nodiscard’ [-Wunused-result]
+   69 |   ~DeviceBuffer() { if (ptr != nullptr) RuntimeFree(ptr); }
+      |                                         ~~~~~~~~~~~^~~~~
+tools/grouped_moe_microbench.cpp:8:21: note: in call to ‘RuntimeError RuntimeFree(void*)’, declared here
+    8 | inline RuntimeError RuntimeFree(void* p) { return hipFree(p); }
+      |                     ^~~~~~~~~~~
+tools/grouped_moe_microbench.cpp:5:7: note: ‘RuntimeError’ {aka ‘hipError_t’} declared here
+    5 | using RuntimeError = hipError_t;
+      |       ^~~~~~~~~~~~
+COMPILE_OK
