@@ -23,13 +23,12 @@ code using the Gufo public extension interfaces; it does not vendor vLLM.
 - Full-residency planning and transactional upload. It reserves weight-only
   budgets on both devices, groups adjacent decoder blocks with the full
   512 experts per MoE, keeps all tensors (including vision and MTP by default)
-  in ROCm UMA or CUDA VRAM, and rejects insufficient budgets. No expert
-  streaming, host disk reads, or page-backed weights during inference.
+  in ROCm UMA or CUDA VRAM when selected, and rejects insufficient budgets.
+  No expert streaming, host disk reads, or page-backed weights during inference.
   The checkpoint object may be destroyed immediately after successful upload.
 - HIP device allocation or explicit pinned mapped UMA for an integrated
   GPU; CUDA primary-context device allocation using the driver library.
-  Device allocations are RAII, and the GPU target requires HIP. This code
-  has been compiled but not used to allocate the full model in a live process.
+  Device allocations are RAII, and the GPU target requires HIP.
 
 ## Inspect the real weights
 
@@ -71,20 +70,18 @@ selection also append `nemochonk` to the existing `GUFO_EXTENSIONS` list;
 do not replace the installed Qwen providers. Build with the existing Gufo
 GPU toolchain. Targets: `gufo_nemochonk` and `gufo_nemochonk_gpu`.
 
-The provider advertises **unavailable** until the forward runner exists.
-Do not add a live router profile or swap the running Gufo binary yet.
+The native runner is registered in the main Gufo release build and the
+`nemochonk-nano` preset is in `/app/gufo/models.ini`. It supports Tekken
+tokenization, text generation, lazy vision encoding, RAM/disk prefix cache,
+and optional depth-3 MTP. See HANDOVER2.md and HANDOVER3.md for the actual
+launch paths and benchmark archive.
 
-## Remaining native inference work
+## Performance work and qualification
 
-1. Wire the resident device tensor views into actual ROCm and CUDA operators,
-   including chunked/paged GDP state, causal convolution, sparse DSA indexer
-   and sparse MQA, latent MoE/squared ReLU, and the three residual streams.
-2. Add GPU-to-GPU activation transfer at the chosen boundary, real session state
-   accounting and prefix/cancellation/rollback support. No disk expert reads.
-3. Add Tekken v15 tokenizer, native chat framing and Gufo TextModelRunner.
-4. Establish logits parity against Mistral reference, then enable text;
-   implement MTP and vision before advertising their capabilities.
-
-The current code is a checkpoint loader, placement/uploader, and reference
-operator foundation, not a running inference engine. Gufo's active binary and
-models.ini were not modified.
+The candidate integrates BF16 BLAS prefill with resident MXFP8-rounded
+weights, grouped MXFP4 experts, chunkwise GDP and batched sparse MQA,
+cache-only MTP prompt prefill and transactional target verification.
+GPU kernels and isolated MTP continuation have been tested on real devices;
+full-model numerical/throughput qualification is separate. See
+PERF_PROGRESS.md for measured results and pending acceptance checks. Do not
+interpret an optimized kernel test as evidence of end-to-end speedup.
