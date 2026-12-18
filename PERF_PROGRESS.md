@@ -85,3 +85,40 @@ Full-model benchmark is now running after the user authorized eviction of the Qw
   rocbox-terminal: `/run/user/1000/mcp-shell/17222/out`.
   Full-model throughput and parity are not yet established; 8897 and
   post-optimization cache/vision regression remain pending.
+
+## Direct optimization round — 2026-12-18 (manager)
+
+Baseline (`nemochonk-perf-20261218-094203`, commit 67f3bca): PP64 59.90, PP512 160.92,
+PP2048 163.74, PP8192 148.40 tok/s; decode off 9.64, MTP 8.33 tok/s (89.3% acceptance).
+Main repo integration commit: a76b58a (`models.ini` NemoChonk profile, integrated-vision
+router metadata + test). Extension commits: 6994edc (evidence/harness/profiling helpers),
+44ceb45 (kernel optimizations below).
+
+Implemented and isolated-tested (HIP + CUDA kernel tests PASS):
+- Grouped MoE rewrite (src/grouped_moe_kernels.cu): packed tile M64/N128, 256 threads,
+  vectorized uint4 packed-weight decode via BF16 base table, adaptive M16 fragments;
+  microbench HIP B1024 51.6 ms/layer (CUDA 19.7 ms/layer), correctness all cases PASS.
+- GDP chunk recurrence rewritten warp-per-(head,v) with register state and warp reductions;
+  single-token kGdp routed to same kernel; t10 tests PASS.
+- Sparse MQA: vectorized uint2 K/V loads, 4-warp value accumulation, fast bitwise e4m3
+  decode; index_score_batch hoists key decode across heads; t10 attention/index tests PASS.
+- Fused read+norm kernel (kReadNorm) and vectorized wide_write.
+- Integrated next-low-hanging route_parallel/kRouteScalar/kArgmax device argmax (MTP);
+  prefill kernel tests + argmax tests PASS.
+
+Measured in profile harness (context 131072, chunk 1024):
+- Prefill off: PP2048 295.6 tok/s (1.81x), PP8192 287.2 tok/s (1.94x).
+- Per-chunk ROCm breakdown (chunk0/8192): total ~3.37s; moe_grouped ~0.86-0.93s,
+  gdp_gemm ~0.94s, moe_dense ~0.50s, gdp_recur ~0.27s, sparse_proj ~0.11s,
+  sparse_attn 0.11s->0.50s with context, sparse_index 0.01->0.09s, moe_route ~0.087s,
+  gdp_conv ~0.067s; CUDA chunk ~0.19-0.24s.
+- Decode off (prompt 64, disk-cache off, 64 tok): 17.8 tok/s (~53.6 ms/token).
+- MTP (64 tok): 12.36 tok/s, drafts 53/accepted 46; accept round ~230ms
+  (verify ~213ms, draft ~16ms), rejection round ~425-449ms (replay ~194-217ms).
+  MTP verification/replay is now the critical path; full-matrix parity/benchmark pending.
+
+Delegated in parallel (worktrees under /app/gufo/worktrees, branches perf/ext-*):
+- ext-mtp: profile/optimize ForwardBatchAllLogits B=4, rollback/replay, MTP speedup.
+- ext-sparse: long-context sparse attention/index/topk kernels.
+- ext-dense: dense GEMM path (transposed layout/Gemv compatibility, hipBLASLt, activation reuse).
+- ext-gdp: GDP/conv/norm and further grouped-MoE kernel tuning.
