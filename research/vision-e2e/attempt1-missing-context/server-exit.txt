@@ -1,0 +1,1 @@
+live-e2e server stopped after SIGTERM seconds=4

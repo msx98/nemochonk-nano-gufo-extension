@@ -1,0 +1,2 @@
+2026-12-18 05:27:28 [INFO] [gpu] event=queue_budget kind=llm observed=0 budget=8 expected_max=3 cap=2
+2026-12-18 05:27:28 [INFO] [loader] event=load_started kind=text artifact=/home/slow/files/NemoChonk rss_mib=171 host_available_mib=52201

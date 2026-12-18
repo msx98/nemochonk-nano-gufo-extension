@@ -1,0 +1,28 @@
+2026-12-18 05:47:03 [INFO] [gpu] event=queue_budget kind=llm observed=0 budget=8 expected_max=3 cap=2
+2026-12-18 05:47:03 [INFO] [loader] event=load_started kind=text artifact=/home/slow/files/NemoChonk rss_mib=169 host_available_mib=52382
+2026-12-18 05:54:01 [INFO] [loader] event=load_phase phase=sessions rss_mib=42939 host_available_mib=9822
+2026-12-18 05:54:01 [INFO] [cache] schema=component-cache-v1 event=ram_admission requested_bytes=1073741824 host_ceiling_bytes=1073741824 owned_manifest_bytes=748 slot_pinned_bytes=0 staging_capacity_bytes=8388608 ledger_ram_bytes=29059 borrowable_bytes=0 proposed_grant_bytes=1065353964 additional_bytes=1073741824
+2026-12-18 05:54:01 [INFO] [cache] schema=component-cache-v1 event=configured sessions=1 snapshot_entries=128 capacity_bytes=1065353964 staging_capacity_bytes=8388608 automatic_bytes=1073742198 max_bytes=1065353964 disk_capacity_bytes=1073741824 disk_metadata_allowance_bytes=33292311 slot_pinned_bytes=0 owned_manifest_bytes=748 ram_cache=on disk_backing_bytes=0 borrowable_bytes=0 own_grant_bytes=1065353964
+2026-12-18 05:54:01 [WARN] [cache] schema=component-cache-v1 event=ram_cache_trimmed requested_bytes=1073741824 capacity_bytes=1065353964
+2026-12-18 05:54:01 [INFO] [loader] event=structured_output_prepared vocabulary_tokens=262144 prepare_ms=45.5 rss_delta_kib=0 rss_mib=44441 host_available_mib=8318
+2026-12-18 05:54:01 [INFO] [sampling] event=defaults thinking=auto temperature=0 top_k=0 top_p=1 min_p=0 min_keep=0 seed=-1 repeat_penalty=1 repeat_last_n=64 frequency_penalty=0 presence_penalty=0
+2026-12-18 05:54:01 [INFO] [loader] event=load_completed kind=text elapsed_ms=418114 monotonic_us=279236989777 model=NemoChonk-Nano sessions=1 context_tokens=16384 speculative=off draft_limit=7 disk_cache=enabled rss_mib=44441 host_available_mib=8318 gpu_device_used_mib=40428 gpu_device_total_mib=57344
+2026-12-18 05:54:01 [INFO] [server] event=listening monotonic_us=279236990523 address=http://127.0.0.1:18209 max_connections=16 max_body_bytes=8388608
+2026-12-18 05:54:03 [INFO] [http] request=r2 event=received method=POST path=/v1/chat/completions body_bytes=134
+2026-12-18 05:54:03 [INFO] [cache] schema=component-cache-v1 event=disk_restore tokens=8 bytes=119210008 pieces=114 stream_acquire_ms=0.027899 stream_wait_ms=0.005270 filesystem_ms=126.837055 checksum_ms=7.084262 staging_wait_ms=0.001110
+2026-12-18 05:54:03 [INFO] [cache] schema=component-cache-v1 event=acquire reuse=disk selected_tokens=8 restored_bytes=119210008 remapped_bytes=0
+2026-12-18 05:54:06 [INFO] [cache] schema=component-cache-v1 event=retention action=0 reason=0 tokens=8 purpose=2 rank=3 unique_bytes_freed=0 ledger_bytes=962665245
+2026-12-18 05:54:06 [INFO] [cache] schema=component-cache-v1 event=persistence_refused reason=min_step tokens=8 checkpoint_id=6
+2026-12-18 05:54:06 [INFO] [http] request=r2 event=completed method=POST path=/v1/chat/completions status=200 duration_ms=2572.3 outcome=completed prompt_tokens=8 prefill_tokens=0 generated_tokens=16 finish=length cache=disk cached_tokens=8 cache_restore_ms=194.1 queue_depth=1 resident_at_admission=1 queue_ms=239.8 shared_prefix_wait_ms=0.0 ttft_ms=239.9 prefill_tps=0.0 decode_tps=7.1 batch_width=1 plan=serial-c1 draft_accepted=0 draft_proposed=0 draft_rounds=0 cache_schema=component-cache-v1 cache_reuse=disk cache_captures=1 cache_captured_capacity_bytes=119275520 cache_global_ledger_bytes=962665860 cache_snapshot_bytes=119210008 rss_mib=44531 host_available_mib=8065
+2026-12-18 05:54:06 [INFO] [http] request=r3 event=received method=POST path=/v1/chat/completions body_bytes=1171
+2026-12-18 05:54:06 [INFO] [cache] event=frontier_capture_refused reason=capture estimate rewound without restore
+2026-12-18 05:54:06 [INFO] [cache] schema=component-cache-v1 event=disk_restore tokens=89 bytes=119210008 pieces=114 stream_acquire_ms=0.026440 stream_wait_ms=0.005159 filesystem_ms=94.637124 checksum_ms=7.487008 staging_wait_ms=0.001340
+2026-12-18 05:54:06 [INFO] [cache] schema=component-cache-v1 event=acquire reuse=disk selected_tokens=89 restored_bytes=119210008 remapped_bytes=0
+2026-12-18 05:54:06 [INFO] [cache] schema=component-cache-v1 event=retention action=0 reason=0 tokens=89 purpose=2 rank=3 unique_bytes_freed=0 ledger_bytes=962667036
+2026-12-18 05:54:06 [INFO] [cache] schema=component-cache-v1 event=persistence_refused reason=min_step tokens=89 checkpoint_id=8
+2026-12-18 05:54:06 [INFO] [http] request=r3 event=completed method=POST path=/v1/chat/completions status=200 duration_ms=524.2 outcome=completed prompt_tokens=89 prefill_tokens=0 generated_tokens=2 finish=stop cache=disk cached_tokens=89 cache_restore_ms=110.7 queue_depth=1 resident_at_admission=1 queue_ms=153.1 shared_prefix_wait_ms=0.0 ttft_ms=153.2 prefill_tps=0.0 decode_tps=7.2 batch_width=1 plan=serial-c1 draft_accepted=0 draft_proposed=0 draft_rounds=0 cache_schema=component-cache-v1 cache_reuse=disk cache_captures=1 cache_captured_capacity_bytes=119275520 cache_global_ledger_bytes=962667895 cache_snapshot_bytes=119210008 rss_mib=44515 host_available_mib=8018
+2026-12-18 05:54:06 [INFO] [cache] event=frontier_capture_refused reason=capture estimate rewound without restore
+2026-12-18 05:54:06 [INFO] [server] event=shutdown_requested signal=15
+2026-12-18 05:54:06 [INFO] [cache] schema=component-cache-v1 event=state_lending sheds=0
+2026-12-18 05:54:06 [INFO] [cache] schema=component-cache-v1 event=retention action=2 reason=9 tokens=8 purpose=2 rank=3 unique_bytes_freed=823 ledger_bytes=954259881
+2026-12-18 05:54:06 [INFO] [cache] schema=component-cache-v1 event=retention action=2 reason=9 tokens=89 purpose=2 rank=3 unique_bytes_freed=1179 ledger_bytes=954258702

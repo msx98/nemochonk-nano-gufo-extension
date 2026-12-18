@@ -1,0 +1,5 @@
+live-e2e launched pid=56370 binary=/app/gufo/volumes/gufo-latest/build/release/gufo
+live-e2e ready after polls=86
+live-e2e text request status=200
+live-e2e image request status=200 seconds=5
+live-e2e complete statuses text=200 image=200

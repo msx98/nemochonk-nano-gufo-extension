@@ -1,0 +1,22 @@
+DENSE BENCH backend=rocm:rocblas:bf16 device=0
+SHAPE N=1024 K=1024 backend=rocm:rocblas:bf16
+B=1 max_abs=1.90735e-06 max_rel=9.16758e-05 argmax_ok=yes pass=yes new_ms=0.0193954 scalar_ms=0.111997 speedup=5.77441 new_gflops=108.126 scalar_gflops=18.7251
+B=16 max_abs=3.8147e-06 max_rel=9.22765e-05 argmax_ok=yes pass=yes new_ms=0.0546103 scalar_ms=0.0991303 speedup=1.81523 new_gflops=614.434 scalar_gflops=338.488
+B=64 max_abs=3.8147e-06 max_rel=9.78857e-05 argmax_ok=yes pass=yes new_ms=0.0768936 scalar_ms=0.337456 speedup=4.38861 new_gflops=1745.5 scalar_gflops=397.734
+B=256 max_abs=3.8147e-06 max_rel=0.00311526 argmax_ok=yes pass=yes new_ms=0.128176 scalar_ms=1.31899 speedup=10.2904 new_gflops=4188.54 scalar_gflops=407.033
+SHAPE N=4096 K=4096 backend=rocm:rocblas:bf16
+B=1 max_abs=7.62939e-06 max_rel=0.00138696 argmax_ok=yes pass=yes new_ms=0.0435747 scalar_ms=0.473305 speedup=10.8619 new_gflops=770.044 scalar_gflops=70.8939
+B=16 max_abs=7.62939e-06 max_rel=0.00164474 argmax_ok=yes pass=yes new_ms=0.483057 scalar_ms=2.7841 speedup=5.7635 new_gflops=1111.4 scalar_gflops=192.834
+B=64 max_abs=1.52588e-05 max_rel=0.0204082 argmax_ok=yes pass=yes new_ms=1.24942 scalar_ms=9.28325 speedup=7.43004 new_gflops=1718.78 scalar_gflops=231.329
+B=256 max_abs=1.52588e-05 max_rel=0.017341 argmax_ok=yes pass=yes new_ms=2.55187 scalar_ms=49.7097 speedup=19.4797 new_gflops=3366.14 scalar_gflops=172.802
+SHAPE N=12288 K=4096 backend=rocm:rocblas:bf16
+B=1 max_abs=7.62939e-06 max_rel=0.000338868 argmax_ok=yes pass=yes new_ms=0.570015 scalar_ms=1.40744 speedup=2.46913 new_gflops=176.598 scalar_gflops=71.5224
+B=16 max_abs=1.52588e-05 max_rel=0.0232558 argmax_ok=yes pass=yes new_ms=2.7106 scalar_ms=8.52142 speedup=3.14374 new_gflops=594.19 scalar_gflops=189.007
+B=64 max_abs=1.52588e-05 max_rel=0.0222222 argmax_ok=yes pass=yes new_ms=3.78383 scalar_ms=27.5129 speedup=7.27116 new_gflops=1702.63 scalar_gflops=234.161
+B=256 max_abs=2.28882e-05 max_rel=0.047619 argmax_ok=yes pass=yes new_ms=7.72997 scalar_ms=148.98 speedup=19.2731 new_gflops=3333.75 scalar_gflops=172.975
+SHAPE N=4096 K=12288 backend=rocm:rocblas:bf16
+B=1 max_abs=1.52588e-05 max_rel=0.000551116 argmax_ok=yes pass=yes new_ms=0.587859 scalar_ms=1.4086 speedup=2.39615 new_gflops=171.237 scalar_gflops=71.4635
+B=16 max_abs=2.28882e-05 max_rel=0.00704225 argmax_ok=yes pass=yes new_ms=1.66852 scalar_ms=25.0484 speedup=15.0123 new_gflops=965.295 scalar_gflops=64.3001
+B=64 max_abs=3.05176e-05 max_rel=0.02 argmax_ok=yes pass=yes new_ms=3.46035 scalar_ms=126.093 speedup=36.4394 new_gflops=1861.79 scalar_gflops=51.0928
+B=256 max_abs=6.10352e-05 max_rel=0.0236742 argmax_ok=yes pass=yes new_ms=8.31226 scalar_ms=483.061 speedup=58.1143 new_gflops=3100.22 scalar_gflops=53.3469
+DENSE BENCH PASS

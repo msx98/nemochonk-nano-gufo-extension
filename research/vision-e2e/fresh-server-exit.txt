@@ -1,0 +1,1 @@
+fresh-e2e server stopped after SIGTERM seconds=5

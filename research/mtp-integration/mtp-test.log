@@ -1,0 +1,7 @@
+loaded MTP weights device=ROCm mib=1791.45 tensors=2081 ms=13621.2
+opened MTP model depth=3 context=32 state_bytes=21120
+step0 token=63 logits[0..3]=-3.95343,13.5878,5.69452,-1.8734 hidden[0..2]=-0.355993,1.10151,2.80982
+draft tokens: 63 17 17
+sequential depth check passed
+overwrite/rollback and token sensitivity checks passed
+MTP TEST PASS

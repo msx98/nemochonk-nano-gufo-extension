@@ -1,0 +1,6 @@
+fresh-e2e launched pid=60442
+fresh-e2e ready after polls=83
+fresh-e2e text request status=200
+fresh-e2e image request status=200 seconds=30
+fresh-e2e image2 request status=200
+fresh-e2e complete statuses text=200 image=200 image2=200

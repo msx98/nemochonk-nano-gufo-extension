@@ -1,0 +1,20 @@
+Starting: /app/gufo/gufo-runtime.sh serve llm --model /home/slow/files/NemoChonk --context 16384 --sessions 1 --speculative off --cache-ram-bytes 1073741824 --cache-disk /home/models/rocbox/cache/gufo-nemochonk --cache-disk-bytes 1073741824 --served-model-name NemoChonk-Nano --host 127.0.0.1 --port 18097
+2026-12-18 04:51:01 [INFO] [gpu] event=queue_budget kind=llm observed=0 budget=8 expected_max=3 cap=2
+2026-12-18 04:51:01 [INFO] [loader] event=load_started kind=text artifact=/home/slow/files/NemoChonk rss_mib=175 host_available_mib=52689
+2026-12-18 04:58:02 [INFO] [loader] event=load_phase phase=sessions rss_mib=42939 host_available_mib=10360
+2026-12-18 04:58:02 [INFO] [cache] schema=component-cache-v1 event=ram_admission requested_bytes=1073741824 host_ceiling_bytes=1073741824 owned_manifest_bytes=0 slot_pinned_bytes=0 staging_capacity_bytes=8388608 ledger_ram_bytes=25983 borrowable_bytes=0 proposed_grant_bytes=1065353216 additional_bytes=1073741824
+2026-12-18 04:58:02 [INFO] [cache] schema=component-cache-v1 event=configured sessions=1 snapshot_entries=128 capacity_bytes=1065353216 staging_capacity_bytes=8388608 automatic_bytes=1073741824 max_bytes=1065353216 disk_capacity_bytes=1073741824 disk_metadata_allowance_bytes=33292288 slot_pinned_bytes=0 owned_manifest_bytes=0 ram_cache=on disk_backing_bytes=0 borrowable_bytes=0 own_grant_bytes=1065353216
+2026-12-18 04:58:02 [WARN] [cache] schema=component-cache-v1 event=ram_cache_trimmed requested_bytes=1073741824 capacity_bytes=1065353216
+2026-12-18 04:58:02 [INFO] [loader] event=structured_output_prepared vocabulary_tokens=262144 prepare_ms=42.4 rss_delta_kib=1564 rss_mib=44444 host_available_mib=8826
+2026-12-18 04:58:02 [INFO] [sampling] event=defaults thinking=auto temperature=0 top_k=0 top_p=1 min_p=0 min_keep=0 seed=-1 repeat_penalty=1 repeat_last_n=64 frequency_penalty=0 presence_penalty=0
+2026-12-18 04:58:02 [INFO] [loader] event=load_completed kind=text elapsed_ms=421154 monotonic_us=275877883322 model=NemoChonk-Nano sessions=1 context_tokens=16384 speculative=off draft_limit=7 disk_cache=enabled rss_mib=44444 host_available_mib=8828 gpu_device_used_mib=40428 gpu_device_total_mib=57344
+2026-12-18 04:58:02 [INFO] [server] event=listening monotonic_us=275877884019 address=http://127.0.0.1:18097 max_connections=16 max_body_bytes=8388608
+2026-12-18 04:58:02 [INFO] [http] request=r2 event=received method=POST path=/v1/completions body_bytes=9976
+2026-12-18 04:58:02 [INFO] [cache] schema=component-cache-v1 event=acquire reuse=none selected_tokens=0 restored_bytes=0 remapped_bytes=0
+2026-12-18 04:59:52 [INFO] [cache] schema=component-cache-v1 event=retention action=0 reason=0 tokens=2201 purpose=2 rank=3 unique_bytes_freed=0 ledger_bytes=962685721
+2026-12-18 04:59:52 [INFO] [http] request=r2 event=completed method=POST path=/v1/completions status=200 duration_ms=110274.9 outcome=completed prompt_tokens=2201 prefill_tokens=2201 generated_tokens=2 finish=length cache=miss cached_tokens=0 cache_restore_ms=0.0 queue_depth=1 resident_at_admission=1 queue_ms=47.8 shared_prefix_wait_ms=0.0 ttft_ms=109886.9 prefill_tps=20.0 decode_tps=6.7 batch_width=1 plan=serial-c1 draft_accepted=0 draft_proposed=0 draft_rounds=0 cache_schema=component-cache-v1 cache_reuse=none cache_captures=1 cache_captured_capacity_bytes=119275520 cache_global_ledger_bytes=962723160 cache_snapshot_bytes=119210008 cache_disk_queued_bytes=119210008 cache_miss_reason=no_checkpoint common_prefix_tokens=0 nearest_checkpoint_tokens=0 rss_mib=44550 host_available_mib=8290
+2026-12-18 04:59:52 [INFO] [cache] schema=component-cache-v1 event=published tokens=2201 checkpoint_id=2 purpose=0 spacing_exempt=0 payload_bytes=119210008
+2026-12-18 04:59:53 [INFO] [cache] event=frontier_capture_refused reason=capture estimate rewound without restore
+2026-12-18 04:59:57 [INFO] [server] event=shutdown_requested signal=15
+2026-12-18 04:59:57 [INFO] [cache] schema=component-cache-v1 event=state_lending sheds=0
+2026-12-18 04:59:57 [INFO] [cache] schema=component-cache-v1 event=retention action=2 reason=9 tokens=2201 purpose=2 rank=3 unique_bytes_freed=9347 ledger_bytes=954273438

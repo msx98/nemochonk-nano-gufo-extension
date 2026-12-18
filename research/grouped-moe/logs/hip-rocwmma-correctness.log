@@ -1,0 +1,13 @@
+PASS small B=1 topk=4 E=16 L=64 D=128 mode=uniform mxfp8=1 max_abs=6.10352e-05 ref_max=904.97 rel_l2=5.70392e-08
+PASS small B=1 topk=4 E=16 L=64 D=128 mode=empty mxfp8=1 max_abs=6.10352e-05 ref_max=1729.54 rel_l2=3.6479e-08
+PASS small B=16 topk=10 E=32 L=128 D=256 mode=uniform mxfp8=1 max_abs=0.23172 ref_max=1420.18 rel_l2=4.01142e-05
+PASS small B=16 topk=10 E=32 L=128 D=256 mode=skewed mxfp8=0 max_abs=9.08249 ref_max=2172.24 rel_l2=0.00295852
+PASS small B=64 topk=10 E=512 L=128 D=256 mode=uniform mxfp8=1 max_abs=0.000442505 ref_max=1691.66 rel_l2=8.28916e-08
+PASS small B=64 topk=10 E=512 L=128 D=256 mode=empty mxfp8=1 max_abs=0.000488281 ref_max=4081.22 rel_l2=6.00579e-08
+PASS small B=256 topk=10 E=512 L=128 D=256 mode=uniform mxfp8=1 max_abs=0.000343323 ref_max=1638.34 rel_l2=7.71147e-08
+PASS small B=256 topk=10 E=512 L=128 D=256 mode=skewed mxfp8=1 max_abs=0.00109863 ref_max=3188.04 rel_l2=6.75618e-08
+PASS small B=256 topk=10 E=512 L=128 D=256 mode=single mxfp8=0 max_abs=22.7729 ref_max=4989.93 rel_l2=0.00303336
+PASS realshape B=1 topk=10 E=16 L=768 D=4096 mode=empty mxfp8=1 max_abs=0.000976562 ref_max=11204.7 rel_l2=5.39392e-08
+PASS realshape B=16 topk=10 E=16 L=768 D=4096 mode=uniform mxfp8=1 max_abs=0.000976562 ref_max=5788.57 rel_l2=8.70508e-08
+PASS realshape B=64 topk=10 E=16 L=768 D=4096 mode=skewed mxfp8=1 max_abs=0.00195312 ref_max=11354.8 rel_l2=7.94417e-08
+ALL GROUPED MOE MICROBENCH TESTS COMPLETED

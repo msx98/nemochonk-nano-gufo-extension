@@ -1,14 +1,44 @@
-Vision real-checkpoint test (ROCm) passed on rocbox:
+NemoChonk vision validation summary (2026-12-18 UTC)
 
-$ ssh rocbox 'cd /app/gufo/extensions/nemochonk && build/vision/vision-test /home/slow/files/NemoChonk /app/gufo/extensions/nemochonk/build ROCM'
-preprocess and placeholder tests passed
-vision tower lazy load and encode passed: bytes=3339231232 embeddings=27648 abs_sum=1846.8 max_delta=0
+1. Real-checkpoint vision unit test (ROCm)
+Command:
+  ssh rocbox 'cd /app/gufo/extensions/nemochonk && build/vision/vision-test /home/slow/files/NemoChonk /app/gufo/extensions/nemochonk/build ROCM'
+Output:
+  preprocess and placeholder tests passed
+  vision tower lazy load and encode passed: bytes=3339231232 embeddings=27648 abs_sum=1846.8 max_delta=0
 
-Live end-to-end image request attempt:
-- main binary timestamp: 2026-12-18 04:43:54 UTC (newer than current extension sources)
-- no extension source newer than binary; kernel libs built at 04:40
-- launched dedicated native server on 127.0.0.1:18209 with:
-  /app/gufo/gufo-runtime.sh serve llm --model /home/slow/files/NemoChonk --context 16384 --sessions 1 --speculative off --cache-ram-bytes 1073741824 --cache-disk /home/models/rocbox/cache/gufo-nemochonk-vision-e2e --cache-disk-bytes 1073741824 --served-model-name NemoChonk-Nano --host 127.0.0.1 --port 18209
-- /ready stayed HTTP 503 (Loading weights, progress 0.05) after 03:20 elapsed; RSS ~43.9 GiB, rchar=28174626449 bytes, nvidia-smi 13302 MiB used.
-- stopped per manager instruction to release RAM/GPU for T4 disk-cache e2e. No server process remains; host available ~51 GiB, CUDA free ~16026 MiB.
-- remaining blocker: full native model load (~44+ GiB checkpoint read) takes >3 minutes on this host and must run when no other worker needs GPU/RAM.
+2. Real end-to-end HTTP image request on fresh cache
+Server command (detached on rocbox, fresh cache directory /home/models/rocbox/cache/gufo-nemochonk-vision-e2e-fresh):
+  /app/gufo/gufo-runtime.sh serve llm --model /home/slow/files/NemoChonk --context 16384 --sessions 1 --speculative off --cache-ram-bytes 1073741824 --cache-disk /home/models/rocbox/cache/gufo-nemochonk-vision-e2e-fresh --cache-disk-bytes 1073741824 --served-model-name NemoChonk-Nano --host 127.0.0.1 --port 18209
+- Binary rebuilt with lazy vision log lines before this run; source includes gufo::server::Logger::Info("vision", ...) in runner.cpp.
+- Model load completed at 06:04:51 UTC (elapsed_ms=414051, ~6m54s); /ready returned 200 after polls=83.
+- Startup log had NO vision load lines. Process maps before any request: 0 libnemochonk_vision entries.
+
+Text-only request (fresh-text-response.json, r2):
+- HTTP 200; prompt_tokens=8, prefill_tokens=8, cached_tokens=0, cache=miss.
+- Content: [THINK]I need respond to user "The capital of France is". Should complete Paris
+- After text request, process maps still had 0 libnemochonk_vision entries; no vision log lines. Confirms text-only path never touches VisionTower.
+
+Image request (image-request-fresh.json, r3):
+- Input: 84x84 solid red RGB PNG (red-square-84.png) as data:image/png;base64,... plus text "What is in this image? Answer briefly.", temperature 0, max_tokens 16.
+- HTTP 200; prompt_tokens=24 (prefill_tokens=24), prefill_chunks=1, cached_tokens=0, duration_ms=29994.2, ttft_ms=27647.9, finish_reason=length.
+- Content: [THINK]I need respond to user image. Should inspect image. It appears solid red
+- Server log confirms lazy load and encode during prefill:
+    2026-12-18 06:04:55 [INFO] [vision] event=lazy_create checkpoint=/home/slow/files/NemoChonk kernel_directory=/app/gufo/extensions/nemochonk/build
+    2026-12-18 06:05:21 [INFO] [vision] event=lazy_encode grid=3x3 image_tokens=9 embedding_values=27648
+- Process maps after image request: 4 libnemochonk_vision_hip.so entries; RSS grew 45551936 KiB -> 48831064 KiB.
+- No placeholder mismatch or other errors in server log.
+
+Second identical image request (fresh-image2-response.json, r4):
+- HTTP 200; prompt_tokens=24, prefill_tokens=0, cached_tokens=24, cache=memory, cache_restore_ms=9.6, duration_ms=2353.6.
+- Content: [THINK]I need respond to user image. Should inspect image. It appears solid red
+- Process maps stayed at 4 libnemochonk_vision entries and no second lazy_create/lazy_encode occurred, confirming cached embeddings/prefix reuse without re-encoding.
+
+Shutdown:
+- Server stopped cleanly on SIGTERM: "fresh-e2e server stopped after SIGTERM seconds=5"; port 18209 closed; no run-fresh/gufo process remains from this test.
+
+Artifacts under research/vision-e2e/:
+- fresh-server.log, fresh-run.log, fresh-ready.json, fresh-memory.txt, fresh-server-exit.txt
+- fresh-text-status.txt/headers/response, fresh-image-status.txt/headers/response, fresh-image2-status.txt/response
+- fresh-maps-before.txt (0), fresh-maps-after-text.txt (0), fresh-maps-after-image.txt (4), fresh-maps-after-image2.txt (4)
+- text-request-fresh.json, image-request-fresh.json, red-square-84.png, run-fresh.sh

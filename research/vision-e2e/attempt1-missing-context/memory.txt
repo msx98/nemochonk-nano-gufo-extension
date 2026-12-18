@@ -1,0 +1,18 @@
+before-text
+    PID     ELAPSED   RSS    VSZ STAT
+  56370       07:10 45432136 70323796 Sl
+               total        used        free      shared  buff/cache   available
+Mem:            61Gi        53Gi       3.4Gi        43Gi        54Gi       8.5Gi
+Swap:           31Gi       3.6Gi        28Gi
+after-text
+    PID     ELAPSED   RSS    VSZ STAT
+  56370       07:13 45520760 70612536 Sl
+               total        used        free      shared  buff/cache   available
+Mem:            61Gi        53Gi       3.5Gi        43Gi        54Gi       8.1Gi
+Swap:           31Gi       3.6Gi        28Gi
+after-image
+    PID     ELAPSED   RSS    VSZ STAT
+  56370       07:18 45489804 70573288 Sl
+               total        used        free      shared  buff/cache   available
+Mem:            61Gi        53Gi       3.5Gi        43Gi        54Gi       8.1Gi
+Swap:           31Gi       3.6Gi        28Gi

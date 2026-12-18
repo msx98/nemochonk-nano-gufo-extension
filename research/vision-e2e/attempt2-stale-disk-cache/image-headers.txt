@@ -1,0 +1,11 @@
+HTTP/1.1 200 OK
+Content-Type: application/json
+Access-Control-Allow-Origin: *
+Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS
+Access-Control-Allow-Headers: Content-Type, Authorization, Range
+Server-Timing: ttft;dur=153.171, inter_token;dur=149.626, max_inter_token;dur=149.626
+X-Request-Id: r3
+Content-Length: 4973
+Connection: keep-alive
+Date: Fri, 18 Dec 2026 05:54:06 GMT
+

@@ -1,0 +1,29 @@
+[0/2] Re-checking globbed directories...
+[1/6] Building the Rust components (release)
+warning: unnecessary `unsafe` block
+   --> src/runtime/cache/cache_manifest/src/crc.rs:223:13
+    |
+223 |             unsafe { _mm_prefetch::<_MM_HINT_T0>(bytes.as_ptr().wrapping_add(256).cast()) };
+    |             ^^^^^^ unnecessary `unsafe` block
+    |
+    = note: `#[warn(unused_unsafe)]` (part of `#[warn(unused)]`) on by default
+
+warning: `gufo-cache-manifest` (lib) generated 1 warning
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.14s
+[2/6] Building CXX object extensions/build/nemochonk/build/CMakeFiles/gufo_nemochonk_gpu.dir/app/gufo/extensions/nemochonk/src/mtp.cpp.o
+[3/6] Building CXX object extensions/build/nemochonk/build/CMakeFiles/gufo_nemochonk_gpu.dir/app/gufo/extensions/nemochonk/src/forward.cpp.o
+[4/6] Building CXX object extensions/build/nemochonk/build/CMakeFiles/gufo_nemochonk_gpu.dir/app/gufo/extensions/nemochonk/src/runner.cpp.o
+/app/gufo/extensions/nemochonk/src/runner.cpp: In member function ‘virtual gufo::ext::TextRunnerDescriptor nemochonk::{anonymous}::NemoRunner::Descriptor() const’:
+/app/gufo/extensions/nemochonk/src/runner.cpp:469:5: warning: missing initializer for member ‘gufo::ext::TextRunnerDescriptor::sampling_defaults’ [-Wmissing-field-initializers]
+  469 |     };
+      |     ^
+/app/gufo/extensions/nemochonk/src/runner.cpp: In member function ‘virtual gufo::ext::TextRunnerResourceClaim nemochonk::{anonymous}::NemoRunner::ResourceClaim() const’:
+/app/gufo/extensions/nemochonk/src/runner.cpp:483:5: warning: missing initializer for member ‘gufo::ext::TextRunnerResourceClaim::state_capacity_bytes’ [-Wmissing-field-initializers]
+  483 |     };
+      |     ^
+/app/gufo/extensions/nemochonk/src/runner.cpp:483:5: warning: missing initializer for member ‘gufo::ext::TextRunnerResourceClaim::prompt_state_bytes_per_token’ [-Wmissing-field-initializers]
+/app/gufo/extensions/nemochonk/src/runner.cpp:483:5: warning: missing initializer for member ‘gufo::ext::TextRunnerResourceClaim::prompt_admission_budget_bytes’ [-Wmissing-field-initializers]
+/app/gufo/extensions/nemochonk/src/runner.cpp:483:5: warning: missing initializer for member ‘gufo::ext::TextRunnerResourceClaim::prompt_admission_available_bytes’ [-Wmissing-field-initializers]
+/app/gufo/extensions/nemochonk/src/runner.cpp:483:5: warning: missing initializer for member ‘gufo::ext::TextRunnerResourceClaim::demand_mapped_state_bytes’ [-Wmissing-field-initializers]
+[5/6] Linking HIP static library extensions/build/nemochonk/build/libgufo_nemochonk_gpu.a
+[6/6] Linking HIP executable gufo

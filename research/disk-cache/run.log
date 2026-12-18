@@ -1,0 +1,6 @@
+=== phase1 cold start/request/save ===
+STATUS 200 {"id":"cmpl-qnusriwhteqq","object":"text_completion","created":1797569882,"model":"NemoChonk-Nano","choices":[{"text":" The quick","index":0,"logprobs":null,"finish_reason":"length"}],"usage":{"prompt_tokens":2201,"completion_tokens":2,"total_tokens":2203,"prompt_tokens_details":{"cached_tokens":0},"cached_tokens":0,"prompt_tokens_per_second":20.038411662269787,"completion_tokens_per_second":6.705
+=== phase2 restart/restore ===
+STATUS 200 {"id":"cmpl-k6zw4lzegi9f","object":"text_completion","created":1797570419,"model":"NemoChonk-Nano","choices":[{"text":" The quick","index":0,"logprobs":null,"finish_reason":"length"}],"usage":{"prompt_tokens":2201,"completion_tokens":2,"total_tokens":2203,"prompt_tokens_details":{"cached_tokens":2201},"cached_tokens":2201,"prompt_tokens_per_second":0,"completion_tokens_per_second":6.57481667496194
+=== phase2b restored-suffix retry ===
+STATUS 200 {"id":"cmpl-hrtfeopvlmud","object":"text_completion","created":1797570420,"model":"NemoChonk-Nano","choices":[{"text":"aa a","index":0,"logprobs":null,"finish_reason":"length"}],"usage":{"prompt_tokens":2202,"completion_tokens":2,"total_tokens":2204,"prompt_tokens_details":{"cached_tokens":2201},"cached_tokens":2201,"prompt_tokens_per_second":5.348585387951404,"completion_tokens_per_second":6.6825

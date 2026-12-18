@@ -1,0 +1,22 @@
+before-text
+    PID     ELAPSED   RSS    VSZ STAT
+  60442       06:55 45477900 70324480 Sl
+               total        used        free      shared  buff/cache   available
+Mem:            61Gi        53Gi       3.4Gi        42Gi        54Gi       8.7Gi
+Swap:           31Gi       2.4Gi        29Gi
+after-text
+    PID     ELAPSED   RSS    VSZ STAT
+  60442       06:58 45551936 70602068 Sl
+               total        used        free      shared  buff/cache   available
+Mem:            61Gi        53Gi       3.5Gi        42Gi        54Gi       8.6Gi
+Swap:           31Gi       2.4Gi        29Gi
+after-image
+    PID     ELAPSED   RSS    VSZ STAT
+  60442       07:28 48831064 73838724 Sl
+               total        used        free      shared  buff/cache   available
+Mem:            61Gi        56Gi       3.4Gi        46Gi        54Gi       5.5Gi
+Swap:           31Gi       2.4Gi        29Gi
+7fdf18600000-7fdf1860c000 r--p 00000000 fd:01 3032877                    /app/gufo/extensions/nemochonk/build/libnemochonk_vision_hip.so
+7fdf1860c000-7fdf1860e000 r-xp 0000b000 fd:01 3032877                    /app/gufo/extensions/nemochonk/build/libnemochonk_vision_hip.so
+7fdf1860e000-7fdf1860f000 r--p 0000c000 fd:01 3032877                    /app/gufo/extensions/nemochonk/build/libnemochonk_vision_hip.so
+7fdf1860f000-7fdf18610000 rw-p 0000c000 fd:01 3032877                    /app/gufo/extensions/nemochonk/build/libnemochonk_vision_hip.so

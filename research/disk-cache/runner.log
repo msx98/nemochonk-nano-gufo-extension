@@ -1,0 +1,24 @@
+=== phase1 cold start/request/save ===
+STATUS 200 {"id":"cmpl-a0zt996fsq8g","object":"text_completion","created":1797565114,"model":"NemoChonk-Nano","choices":[{"text":" The quick","index":0,"logprobs":null,"finish_reason":"length"}],"usage":{"prompt_tokens":2201,"completion_tokens":2,"total_tokens":2203,"prompt_tokens_details":{"cached_tokens":0},"cached_tokens":0,"prompt_tokens_per_second":7.058991835442764,"completion_tokens_per_second":6.7283
+=== phase2 restart/restore ===
+HTTPS 400 {"error":{"message":"invalid adapter prefill plan","type":"invalid_request_error","code":"invalid_prompt"}}
+Traceback (most recent call last):
+  File "<stdin>", line 6, in <module>
+  File "/usr/lib/python3.12/urllib/request.py", line 215, in urlopen
+    return opener.open(url, data, timeout)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.12/urllib/request.py", line 521, in open
+    response = meth(req, response)
+               ^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.12/urllib/request.py", line 630, in http_response
+    response = self.parent.error(
+               ^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.12/urllib/request.py", line 559, in error
+    return self._call_chain(*args)
+           ^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.12/urllib/request.py", line 492, in _call_chain
+    result = func(*args)
+             ^^^^^^^^^^^
+  File "/usr/lib/python3.12/urllib/request.py", line 639, in http_error_default
+    raise HTTPError(req.full_url, code, msg, hdrs, fp)
+urllib.error.HTTPError: HTTP Error 400: Bad Request
