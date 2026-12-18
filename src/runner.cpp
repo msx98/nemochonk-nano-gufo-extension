@@ -301,8 +301,8 @@ class NemoRunner final : public gufo::ext::HipTextModelRunner {
         .per_request_state_bytes =
             state.rocm + state.cuda + (std::size_t{64} << 20),
         .temporary_scratch_bytes = 0,
-        .retained_snapshot_capacity_bytes = std::size_t{512} << 20,
-        .retained_snapshot_ceiling_bytes = std::size_t{512} << 20,
+        .retained_snapshot_capacity_bytes = std::size_t{1024} << 20,
+        .retained_snapshot_ceiling_bytes = std::size_t{1024} << 20,
         .requires_device_runtime_lock = true,
     };
   }
