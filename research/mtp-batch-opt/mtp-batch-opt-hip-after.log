@@ -1,0 +1,23 @@
+MTP KERNEL BENCH backend=rocm:rocblas:bf16
+dense name=output             rows=262144 cols=3072  B=4 copies=1 quant_ms=0.0034 cast_ms=0.0032 gemm_ms=37.2682 full_ms=38.4028 gemv1_ms=6.7239 gemv4x_ms=26.8957 gemvbatch_ms=6.9003
+dense name=gdp_wq             rows=3072   cols=3072  B=4 copies=15 quant_ms=0.0029 cast_ms=0.0023 gemm_ms=0.3331 full_ms=0.3228 gemv1_ms=0.0988 gemv4x_ms=0.3953 gemvbatch_ms=0.1003
+dense name=gdp_wk             rows=9216   cols=3072  B=4 copies=5 quant_ms=0.0038 cast_ms=0.0024 gemm_ms=1.0170 full_ms=1.0689 gemv1_ms=0.2672 gemv4x_ms=1.0687 gemvbatch_ms=0.2648
+dense name=gdp_wv             rows=4608   cols=3072  B=4 copies=10 quant_ms=0.0025 cast_ms=0.0022 gemm_ms=0.4335 full_ms=0.4434 gemv1_ms=0.1408 gemv4x_ms=0.5632 gemvbatch_ms=0.1411
+dense name=gdp_w_beta         rows=72     cols=3072  B=4 copies=607 quant_ms=0.0024 cast_ms=0.0021 gemm_ms=0.1161 full_ms=0.1194 gemv1_ms=0.0071 gemv4x_ms=0.0286 gemvbatch_ms=0.0079
+dense name=gdp_wo             rows=3072   cols=1536  B=4 copies=29 quant_ms=0.0025 cast_ms=0.0021 gemm_ms=0.1621 full_ms=0.1652 gemv1_ms=0.0463 gemv4x_ms=0.1852 gemvbatch_ms=0.0473
+dense name=sparse_wq          rows=4096   cols=3072  B=4 copies=11 quant_ms=0.0027 cast_ms=0.0024 gemm_ms=0.3969 full_ms=0.3781 gemv1_ms=0.1242 gemv4x_ms=0.4970 gemvbatch_ms=0.1239
+dense name=sparse_wo          rows=3072   cols=4096  B=4 copies=11 quant_ms=0.0028 cast_ms=0.0023 gemm_ms=0.4776 full_ms=0.4952 gemv1_ms=0.1840 gemv4x_ms=0.7359 gemvbatch_ms=0.1854
+dense name=index_wq_b         rows=512    cols=3072  B=4 copies=86 quant_ms=0.0024 cast_ms=0.0021 gemm_ms=0.1208 full_ms=0.1218 gemv1_ms=0.0213 gemv4x_ms=0.0853 gemvbatch_ms=0.0215
+dense name=dense_w1           rows=12288  cols=3072  B=4 copies=4 quant_ms=0.0029 cast_ms=0.0025 gemm_ms=1.5672 full_ms=1.6196 gemv1_ms=0.3419 gemv4x_ms=1.3676 gemvbatch_ms=0.3432
+dense name=dense_w2           rows=3072   cols=12288 B=4 copies=4 quant_ms=0.0039 cast_ms=0.0029 gemm_ms=1.3715 full_ms=1.3798 gemv1_ms=0.4548 gemv4x_ms=1.8191 gemvbatch_ms=0.4673
+dense name=moe_gate           rows=512    cols=3072  B=4 copies=86 quant_ms=0.0025 cast_ms=0.0021 gemm_ms=0.1208 full_ms=0.1225 gemv1_ms=0.0211 gemv4x_ms=0.0845 gemvbatch_ms=0.0234
+dense name=moe_down           rows=768    cols=3072  B=4 copies=57 quant_ms=0.0025 cast_ms=0.0022 gemm_ms=0.1511 full_ms=0.1567 gemv1_ms=0.0332 gemv4x_ms=0.1327 gemvbatch_ms=0.0320
+dense name=moe_up             rows=3072   cols=768   B=4 copies=57 quant_ms=0.0026 cast_ms=0.0022 gemm_ms=0.0935 full_ms=0.0963 gemv1_ms=0.0241 gemv4x_ms=0.0963 gemvbatch_ms=0.0241
+dense name=shared_w1          rows=4096   cols=3072  B=4 copies=11 quant_ms=0.0032 cast_ms=0.0023 gemm_ms=0.4156 full_ms=0.4180 gemv1_ms=0.1259 gemv4x_ms=0.5037 gemvbatch_ms=0.1289
+dense name=shared_w2          rows=3072   cols=4096  B=4 copies=11 quant_ms=0.0032 cast_ms=0.0024 gemm_ms=0.5067 full_ms=0.4839 gemv1_ms=0.1880 gemv4x_ms=0.7520 gemvbatch_ms=0.1824
+allocating synthetic expert weights
+moe B=1 grouped_ms=1.1258 scalar_ms=0.4684
+moe B=2 grouped_ms=2.3904 scalar_ms=1.1105
+moe B=3 grouped_ms=3.1892 scalar_ms=1.7002
+moe B=4 grouped_ms=3.9800 scalar_ms=2.2778
+MTP KERNEL BENCH PASS

@@ -114,6 +114,111 @@ void RequireClose(const std::vector<float>& got, const std::vector<float>& ref,
   std::cout << "PASS " << what << " max_abs_diff=" << diff << "\n";
 }
 
+void TestGemvBatch() {
+  for (const int cols : {64, 35}) {
+    constexpr int rows = 23;
+    constexpr int max_batch = 8;
+    std::mt19937 rng(850 + cols);
+    std::uniform_real_distribution<float> dist(-1.f, 1.f);
+    std::vector<std::uint16_t> w(std::size_t(rows) * cols);
+    std::vector<float> x(std::size_t(max_batch) * cols);
+    for (auto& v : w) v = Bf16Bits(dist(rng));
+    for (auto& v : x) v = dist(rng);
+    DeviceBuffer dw(w.size() * 2), dx(x.size() * 4), dy(std::size_t(max_batch) * rows * 4);
+    DeviceBuffer dref(std::size_t(max_batch) * rows * 4);
+    dw.Upload(w.data(), w.size() * 2);
+    dx.Upload(x.data(), x.size() * 4);
+    for (int batch = 1; batch <= max_batch; ++batch) {
+      Run(Op::kGemvBatch, {dw.ptr, dx.ptr, dy.ptr, nullptr}, {rows, cols, batch});
+      for (int b = 0; b < batch; ++b)
+        Run(Op::kGemv, {dw.ptr, static_cast<float*>(dx.ptr) + std::size_t(b) * cols,
+                        static_cast<float*>(dref.ptr) + std::size_t(b) * rows, nullptr},
+            {rows, cols});
+      std::vector<float> got(std::size_t(batch) * rows), ref(got.size());
+      dy.Download(got.data(), got.size() * 4);
+      dref.Download(ref.data(), ref.size() * 4);
+      const std::string label = "gemv_batch cols=" + std::to_string(cols) +
+                                " B=" + std::to_string(batch);
+      RequireClose(got, ref, 1e-6f, label.c_str());
+    }
+  }
+}
+constexpr float kE2m1[16] = {0.f, .5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f,
+                            -0.f, -.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f};
+void TestExpert() {
+  for (bool down : {false, true}) {
+    constexpr int rows = 37, cols = 1024, slots = 3, experts = 4;
+    const int cols_extra = cols;
+    std::mt19937 rng(860 + int(down));
+    std::uniform_int_distribution<int> byte_dist(0, 255);
+    std::uniform_int_distribution<int> scale_dist(120, 132);
+    DeviceBuffer up(experts * rows * (cols_extra / 2));
+    DeviceBuffer up_scale(experts * rows * (cols_extra / 32));
+    DeviceBuffer dp(experts * rows * (cols_extra / 2));
+    DeviceBuffer dp_scale(experts * rows * (cols_extra / 32));
+    DeviceBuffer table(experts * sizeof(nemochonk::gpu::ExpertPtrs));
+    std::vector<std::uint8_t> h_up(up.bytes), h_us(up_scale.bytes);
+    std::vector<std::uint8_t> h_dp(dp.bytes), h_ds(dp_scale.bytes);
+    for (auto& v : h_up) v = std::uint8_t(byte_dist(rng));
+    for (auto& v : h_dp) v = std::uint8_t(byte_dist(rng));
+    for (auto& v : h_us) v = std::uint8_t(scale_dist(rng));
+    for (auto& v : h_ds) v = std::uint8_t(scale_dist(rng));
+    up.Upload(h_up.data(), h_up.size());
+    up_scale.Upload(h_us.data(), h_us.size());
+    dp.Upload(h_dp.data(), h_dp.size());
+    dp_scale.Upload(h_ds.data(), h_ds.size());
+    const std::size_t wrow = std::size_t(rows) * (cols_extra / 2);
+    const std::size_t srow = std::size_t(rows) * (cols_extra / 32);
+    std::vector<nemochonk::gpu::ExpertPtrs> host_table(experts);
+    for (int e = 0; e < experts; ++e) {
+      host_table[e].up = static_cast<const std::uint8_t*>(up.ptr) + std::size_t(e) * wrow;
+      host_table[e].up_scale = static_cast<const std::uint8_t*>(up_scale.ptr) + std::size_t(e) * srow;
+      host_table[e].down = static_cast<const std::uint8_t*>(dp.ptr) + std::size_t(e) * wrow;
+      host_table[e].down_scale = static_cast<const std::uint8_t*>(dp_scale.ptr) + std::size_t(e) * srow;
+    }
+    table.Upload(host_table.data(), host_table.size() * sizeof(nemochonk::gpu::ExpertPtrs));
+    std::vector<int> ids{2, 0, 3};
+    std::vector<float> x(std::size_t(down ? slots : 1) * cols_extra);
+    std::uniform_real_distribution<float> dist(-1.f, 1.f);
+    for (auto& v : x) v = dist(rng);
+    DeviceBuffer dids(ids.size() * 4), dx(x.size() * 4), dout(slots * rows * 4);
+    dids.Upload(ids.data(), ids.size() * 4);
+    dx.Upload(x.data(), x.size() * 4);
+    const float clamp = 16.f;
+    Run(down ? Op::kExpertDown : Op::kExpertUp,
+        {table.ptr, dids.ptr, dx.ptr, dout.ptr},
+        {rows, cols_extra, slots}, {clamp});
+    std::vector<float> got(slots * rows);
+    dout.Download(got.data(), got.size() * 4);
+    const std::uint8_t* wbuf = down ? h_dp.data() : h_up.data();
+    const std::uint8_t* sbuf = down ? h_ds.data() : h_us.data();
+    std::vector<float> ref(got.size());
+    for (int s = 0; s < slots; ++s) {
+      const int e = ids[s];
+      const float* xs = x.data() + std::size_t(down ? s : 0) * cols_extra;
+      for (int r = 0; r < rows; ++r) {
+        const std::uint8_t* wr = wbuf + std::size_t(e) * wrow + std::size_t(r) * (cols_extra / 2);
+        const std::uint8_t* sr = sbuf + std::size_t(e) * srow + std::size_t(r) * (cols_extra / 32);
+        float sum = 0.f;
+        for (int i = 0; i < cols_extra / 2; ++i) {
+          const std::uint32_t bits = std::uint32_t(sr[i >> 4]) << 23;
+          float scale{};
+          std::memcpy(&scale, &bits, 4);
+          const std::uint8_t byte = wr[i];
+          sum = std::fmaf(kE2m1[byte & 15] * scale, xs[2 * i], sum);
+          sum = std::fmaf(kE2m1[byte >> 4] * scale, xs[2 * i + 1], sum);
+        }
+        if (!down) {
+          const float v = std::max(0.f, clamp * std::tanh(sum / clamp));
+          sum = v * v;
+        }
+        ref[std::size_t(s) * rows + r] = sum;
+      }
+    }
+    const std::string label = down ? "expert_down" : "expert_up";
+    RequireClose(got, ref, 1e-5f, label.c_str());
+  }
+}
 void TestConvBatch() {
   for (int B : {1, 2, 5}) {
     constexpr int W = 24, taps = 4;
@@ -473,6 +578,8 @@ void TestAttentionBatch(int base, int B, bool use_topk_ids) {
 int main() {
   try {
     CheckRuntime(RuntimeSetDevice(0), "set device");
+    TestGemvBatch();
+    TestExpert();
     TestConvBatch();
     TestGdpChunk();
     TestGatedRmsBatch();

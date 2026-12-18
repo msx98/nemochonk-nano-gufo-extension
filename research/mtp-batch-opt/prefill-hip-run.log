@@ -1,0 +1,10 @@
+PASS gemm rows=16 cols=256 batch=7 scales=0 max_abs=0.0193725 max_rel=0.181102 tol=0.460675 argmax_ok=1
+PASS gemm rows=16 cols=256 batch=7 scales=1 max_abs=0 max_rel=0 tol=0.0292334 argmax_ok=1
+PASS gemm rows=8 cols=4096 batch=64 scales=1 max_abs=7.62939e-06 max_rel=4.56788e-06 tol=0.115602 argmax_ok=1
+PASS gemm rows=4 cols=12288 batch=8 scales=1 max_abs=1.52588e-05 max_rel=4.97074e-07 tol=0.241032 argmax_ok=1
+PASS wide_read/wide_write batch exact
+PASS route batch exact
+PASS argmax full-vocab, ties, NaN, infinity
+PASS norm batch shared affine exact
+PASS quant_round contiguous batch groups exact
+ALL PREFILL KERNEL TESTS PASS

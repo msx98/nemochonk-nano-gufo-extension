@@ -27,6 +27,7 @@ void Require(bool condition, std::string message) { if(!condition) Fail(std::mov
 std::size_t DeviceIndex(Device d) { return d == Device::kRocm ? 0 : 1; }
 std::string Prefix(std::size_t layer) { return "layers." + std::to_string(layer) + "."; }
 constexpr std::size_t kIndexRow = 132, kKvRow = 528;
+constexpr std::size_t kSmallGemvBatch = 8;
 float* FloatAt(void* p, std::size_t i) { return static_cast<float*>(p) + i; }
 int* IntAt(void* p, std::size_t i) { return static_cast<int*>(p) + i; }
 enum ProfileCategory : int {
@@ -261,7 +262,9 @@ struct Scratch {
           c.gdp_v_heads*c.gdp_v_dim,c.index_heads*c.index_dim,c.index_heads,
           c.experts,c.vocab})
         gemv_ws_bytes=std::max(gemv_ws_bytes,
-            gpu::GemvTransposedWorkspaceBytes(std::int64_t(rows)));
+            std::max(gpu::GemvTransposedWorkspaceBytes(std::int64_t(rows)),
+                     gpu::GemvTransposedBatchWorkspaceBytes(std::int64_t(rows),
+                         int(kSmallGemvBatch))));
     gemv_ws=alloc(std::max<std::size_t>(4,gemv_ws_bytes));
     if(output) logits=floatbuf(kMaxBatchTokens*c.vocab);
     if(g.HasGroupedMoe()&&c.experts>0&&c.latent%32==0&&c.expert_dim%32==0) {
@@ -454,18 +457,38 @@ struct ForwardModel::Impl {
     Require(t.device==d&&t.type==Dtype::kBF16&&t.shape.size()==2,"invalid matrix: "+matrix);
     const auto cols=t.shape[1];
     const auto* scales=weights->Find(matrix+".qscale_weight");
-    Require(batch*cols<=s.xbf16.size/2,"batch bf16 scratch overflow");
-    if(scales&&options.mxfp8_rounding) {
+    const bool quantized=scales&&options.mxfp8_rounding;
+    const bool tn=options.mxfp8_rounding&&DenseGemmWeightName(matrix+".weight")&&
+        GpuFor(d).DenseWeightTransposed();
+    if(quantized) {
       Require(scales->device==d&&scales->type==Dtype::kF32&&
               cols%32==0&&scales->shape.size()==2&&scales->shape[0]==t.shape[0]&&
               scales->shape[1]==cols/32,"invalid scale: "+matrix);
+    }
+    if(d==Device::kRocm&&batch<=kSmallGemvBatch) {
+      Require(batch*cols<=s.quant.size/sizeof(float),"batch quant scratch overflow");
+      if(quantized) {
+        Quant(GpuFor(d),x,s.quant.ptr(),batch*cols);
+        x=s.quant.ptr();
+      }
+      if(tn) {
+        Require(gpu::GemvTransposedBatchWorkspaceBytes(std::int64_t(t.shape[0]),int(batch))<=
+                    s.gemv_ws.size,"gemv batch workspace overflow");
+        GpuFor(d).Run(Op::kGemvTnBatch,{t.ptr,x,out,s.gemv_ws.ptr()},
+            {std::int64_t(t.shape[0]),std::int64_t(cols),std::int64_t(batch)});
+      } else {
+        GpuFor(d).Run(Op::kGemvBatch,{t.ptr,x,out,nullptr},
+            {std::int64_t(t.shape[0]),std::int64_t(cols),std::int64_t(batch)});
+      }
+      return;
+    }
+    Require(batch*cols<=s.xbf16.size/2,"batch bf16 scratch overflow");
+    if(quantized) {
       GpuFor(d).Run(Op::kQuantCastBf16,{x,s.xbf16.ptr()},
           {std::int64_t(batch*cols)});
     } else {
       GpuFor(d).Run(Op::kCastBf16,{x,s.xbf16.ptr()},{std::int64_t(batch*cols)});
     }
-    const bool tn=options.mxfp8_rounding&&DenseGemmWeightName(matrix+".weight")&&
-        GpuFor(d).DenseWeightTransposed();
     GpuFor(d).Run(tn?Op::kGemmTn:Op::kGemm,
         {t.ptr,s.xbf16.ptr(),out,nullptr},
         {std::int64_t(t.shape[0]),std::int64_t(cols),std::int64_t(batch)});
@@ -498,31 +521,38 @@ struct ForwardModel::Impl {
   void Gdp(const Layer& l,LayerState& state,Scratch& s) const {
     const auto d=l.device;const auto& g=GpuFor(d);const auto a=l.p+"attention.";
     const auto q=c.gdp_qk_heads*c.gdp_qk_dim,v=c.gdp_v_heads*c.gdp_v_dim,h=c.householder;
+    g.ProfileMark(kProfGdpGemm);
     Gemv(d,s,a+"wq",s.x.ptr(),s.q.ptr());
     Gemv(d,s,a+"wk",s.x.ptr(),s.k.ptr());
     Gemv(d,s,a+"wv",s.x.ptr(),s.v.ptr());
     Gemv(d,s,a+"wo_gate",s.x.ptr(),s.gate.ptr());
     Gemv(d,s,a+"w_decay",s.x.ptr(),s.decay.ptr());
     Gemv(d,s,a+"w_beta",s.x.ptr(),s.beta.ptr());
+    g.ProfileMark(kProfGdpConv);
     g.Run(Op::kConv,{s.q.ptr(),W(a+"q_conv1d.weight",d),state.history_q.ptr()},
           {std::int64_t(q),std::int64_t(c.conv)});
     g.Run(Op::kConv,{s.k.ptr(),W(a+"k_conv1d.weight",d),state.history_k.ptr()},
           {std::int64_t(q*h),std::int64_t(c.conv)});
     g.Run(Op::kConv,{s.v.ptr(),W(a+"v_conv1d.weight",d),state.history_v.ptr()},
           {std::int64_t(v*h),std::int64_t(c.conv)});
+    g.ProfileMark(kProfGdpNorm);
     g.Run(Op::kNorm,{s.q.ptr(),s.q.ptr()},{std::int64_t(c.gdp_qk_dim),std::int64_t(c.gdp_qk_heads),2},{1e-6f});
     g.Run(Op::kNorm,{s.k.ptr(),s.k.ptr()},{std::int64_t(c.gdp_qk_dim),std::int64_t(c.gdp_qk_heads*h),2},{1e-6f});
+    g.ProfileMark(kProfGdpRecur);
     g.Run(Op::kGdp,{s.q.ptr(),s.k.ptr(),s.v.ptr(),s.beta.ptr(),s.decay.ptr(),
         s.mix.ptr(),state.gdp.ptr(),W(a+"decay.A_log",d),W(a+"decay.dt_bias",d)},
         {std::int64_t(c.gdp_qk_dim),std::int64_t(c.gdp_v_dim),std::int64_t(h),std::int64_t(c.gdp_v_heads)});
+    g.ProfileMark(kProfGdpGated);
     g.Run(Op::kGatedRms,{s.mix.ptr(),s.gate.ptr(),W(a+"o_norm.weight",d)},
         {std::int64_t(c.gdp_v_dim),std::int64_t(c.gdp_v_heads)},{float(c.norm_eps)});
+    g.ProfileMark(kProfGdpGemm);
     Gemv(d,s,a+"wo",s.mix.ptr(),s.update.ptr());
   }
   void SparseMqa(const Layer& l,LayerState& state,Scratch& s,std::size_t position) const {
     const auto d=l.device;const auto& g=GpuFor(d);const auto a=l.p+"attention.";
     const auto ix=a+"indexer.";
     const auto len=position+1, selected=std::min(len,c.topk);
+    g.ProfileMark(kProfSparseProj);
     Gemv(d,s,a+"wq",s.x.ptr(),s.q.ptr());
     Gemv(d,s,a+"wk",s.x.ptr(),s.k.ptr());
     Gemv(d,s,a+"wv",s.x.ptr(),s.v.ptr());
@@ -538,30 +568,36 @@ struct ForwardModel::Impl {
     Quant(g,s.iq.ptr(),s.iq.ptr(),c.index_heads*c.index_dim,128,1e-10f);
     g.Run(Op::kCacheWrite,{s.ik.ptr(),nullptr,state.index.ptr()},
         {std::int64_t(c.index_dim),1,kIndexRow,std::int64_t(position)},{1e-10f});
+    g.ProfileMark(kProfSparseIndex);
     g.Run(Op::kIndexScore,{s.iq.ptr(),s.iw.ptr(),state.index.ptr(),s.scores.ptr(),s.ids.ptr()},
         {std::int64_t(c.index_heads),std::int64_t(c.index_dim),kIndexRow,std::int64_t(len)});
     const Buffer* indices=&s.ids;
     if(len>c.topk) {
       g.Sort(len,s.sort_work,s.scores,s.sorted,s.ids,s.sorted_ids);indices=&s.sorted_ids;
     }
+    g.ProfileMark(kProfSparseAttn);
     g.Run(Op::kAttentionScore,{s.q.ptr(),state.kv.ptr(),indices->ptr(),s.attn_scores.ptr()},
         {std::int64_t(c.head_dim),std::int64_t(selected),kKvRow,std::int64_t(c.heads)});
     g.Run(Op::kSoftmax,{s.attn_scores.ptr()},{std::int64_t(selected),std::int64_t(c.heads)});
     g.Run(Op::kAttentionValue,{s.attn_scores.ptr(),state.kv.ptr(),indices->ptr(),s.mix.ptr()},
         {std::int64_t(c.head_dim),std::int64_t(selected),kKvRow,std::int64_t(c.heads)});
+    g.ProfileMark(kProfSparseProj);
     Gemv(d,s,a+"wo",s.mix.ptr(),s.update.ptr());
   }
   void Dense(const Layer& l,Scratch& s,const std::string& p,std::size_t width) const {
+    GpuFor(l.device).ProfileMark(kProfMoeDense);
     Gemv(l.device,s,p+"w1",s.x.ptr(),s.hidden.ptr());
     GpuFor(l.device).Run(Op::kRelu2,{s.hidden.ptr()},{std::int64_t(width)},{float(c.relu_clamp)});
     Gemv(l.device,s,p+"w2",s.hidden.ptr(),s.update.ptr());
   }
   void Moe(const Layer& l,Scratch& s) const {
     const auto d=l.device;const auto& g=GpuFor(d);const auto& p=l.f;
+    g.ProfileMark(kProfMoeRoute);
     Gemv(d,s,p+"gate",s.shortcut.ptr(),s.route_logits.ptr());
     g.Run(Op::kRoute,{s.route_logits.ptr(),W(p+"router_biases",d),
         s.route_ids.ptr(),s.route_weights.ptr()},
         {std::int64_t(c.experts),std::int64_t(c.active_experts),1},{float(c.routed_scale)});
+    g.ProfileMark(kProfMoeDense);
     Gemv(d,s,p+"routed_expert_down_proj",s.shortcut.ptr(),s.latent.ptr());
     auto* latent=s.latent.ptr();
     if(options.mxfp8_rounding){Quant(g,latent,s.quant.ptr(),c.latent);latent=s.quant.ptr();}
@@ -579,14 +615,19 @@ struct ForwardModel::Impl {
   }
   void StepLayer(const Layer& l,LayerState& state,Scratch& s,std::size_t pos) const {
     // Routed expert shortcut is from the pre-attention residual.
+    const auto& pg=GpuFor(l.device);
+    pg.ProfileMark(kProfReadWrite);
     if(l.block.ffn==Ffn::kMoe)
       Read(l.device,s,l.f+"shortcut_moe_reader.read_logit",l.f+"shortcut_moe_pre_norm",s.shortcut.ptr());
     Read(l.device,s,l.p+"attention_connection.reader.read_logit",l.p+"attention_norm",s.x.ptr());
     if(l.block.mixer==Mixer::kGdp)Gdp(l,state,s);else SparseMqa(l,state,s,pos);
+    pg.ProfileMark(kProfReadWrite);
     Write(l.device,s,l.p+"attention_connection");
     if(l.block.ffn==Ffn::kNone)return;
+    pg.ProfileMark(kProfReadWrite);
     Read(l.device,s,l.f+"ffn_connection.reader.read_logit",l.f+"ffn_norm",s.x.ptr());
     if(l.block.ffn==Ffn::kDense)Dense(l,s,l.f+"ffn.ffn.",c.dense_dim);else Moe(l,s);
+    pg.ProfileMark(kProfReadWrite);
     Write(l.device,s,l.f+"ffn_connection");
   }
   void GdpBatch(const Layer& l,LayerState& state,Scratch& s,std::size_t B) const {
@@ -682,7 +723,9 @@ struct ForwardModel::Impl {
       Quant(g,latent,s.quant.ptr(),B*c.latent);
       latent=s.quant.ptr();
     }
-    if(s.grouped_ws.owner) {
+    const bool use_grouped=s.grouped_ws.owner&&
+        ((d==Device::kRocm&&B>kMaxBatchTokens)||(d==Device::kCuda&&B>1));
+    if(use_grouped) {
       g.ProfileMark(kProfMoeGrouped);
       gpu::GroupedMoeCall call{};
       call.experts=static_cast<const gpu::ExpertPtrs*>(l.experts.ptr());
@@ -1010,6 +1053,30 @@ struct ForwardSession::Impl {
     const auto B=tokens.size();
     auto current=model.input;
     auto& start_scratch=S(current);
+    if(B==1) {
+      model.GpuFor(current).Run(Op::kEmbed,
+          {model.W("tok_embeddings.weight",current),start_scratch.residual.ptr()},
+          {std::int64_t(c.dim),std::int64_t(c.residuals),tokens[0]});
+      for(std::size_t i=0;i<model.layers.size();++i) {
+        const auto& l=model.layers[i];
+        Transfer(current,l.device);current=l.device;
+        model.StepLayer(l,states[i],S(current),start);
+      }
+      Transfer(current,model.output);current=model.output;
+      auto& s=S(current);
+      model.Read(current,s,"wide_residual_readout.read_logit","norm",s.x.ptr());
+      out.tokens.assign(tokens.begin(),tokens.end());
+      out.hidden.resize(c.dim);
+      model.GpuFor(current).Download(s.x,
+          MutableBytes(out.hidden.data(),out.hidden.size()*sizeof(float)));
+      if(want_logits) {
+        model.Gemv(current,s,"output",s.x.ptr(),s.logits.ptr());
+        out.logits.resize(c.vocab);
+        model.GpuFor(current).Download(s.logits,
+            MutableBytes(out.logits.data(),out.logits.size()*sizeof(float)));
+      } else out.logits.clear();
+      return;
+    }
     for(std::size_t t=0;t<B;++t) {
       model.GpuFor(current).Run(Op::kEmbed,
           {model.W("tok_embeddings.weight",current),
@@ -1142,6 +1209,8 @@ struct ForwardSession::Impl {
     auto& model=*parent->impl_;
     std::scoped_lock lock(model.mutex);
     const auto& c=model.c;
+    const bool prof=std::getenv("NEMOCHONK_PROFILE")!=nullptr;
+    const auto prof_start=std::chrono::steady_clock::now();
     Require(!tx.active,"forward batch transaction already active");
     Require(valid&&pos<model.options.context,"invalid session position");
     Require(!tokens.empty()&&tokens.size()<=kMaxBatchTokens,
@@ -1151,11 +1220,28 @@ struct ForwardSession::Impl {
     valid=false;
     tx.start=pos;
     tx.tokens.assign(tokens.begin(),tokens.end());
+    if(prof) for(const auto& g:model.gpu) if(g) g->ProfileBegin();
     SavePendingMtp(tokens[0]);
+    const auto after_pending=std::chrono::steady_clock::now();
     FillPendingMtp(tokens[0],tx.start);
+    const auto after_fill=std::chrono::steady_clock::now();
     SaveTargetCheckpoint(tx.start,tokens.size());
+    const auto after_checkpoint=std::chrono::steady_clock::now();
     ForwardBatchResult result;
     RunBatchCore(tokens,tx.start,want_logits,result);
+    const auto after_core=std::chrono::steady_clock::now();
+    if(prof) {
+      const auto ms=[](auto a,auto b){
+        return std::chrono::duration<double,std::milli>(b-a).count();
+      };
+      for(const auto& g:model.gpu) if(g) g->ProfileFinish("verify",tokens.size(),tokens.size());
+      std::fprintf(stderr,
+          "NemoChonk batch profile label=verify tokens=%zu pending_ms=%.3f fill_ms=%.3f checkpoint_ms=%.3f core_ms=%.3f total_ms=%.3f\n",
+          tokens.size(),ms(prof_start,after_pending),ms(after_pending,after_fill),
+          ms(after_fill,after_checkpoint),ms(after_checkpoint,after_core),
+          ms(prof_start,after_core));
+      std::fflush(stderr);
+    }
     tx.hidden=result.hidden;
     tx.active=true;
     return result;
@@ -1164,6 +1250,8 @@ struct ForwardSession::Impl {
     auto& model=*parent->impl_;
     std::scoped_lock lock(model.mutex);
     const auto& c=model.c;
+    const bool prof=std::getenv("NEMOCHONK_PROFILE")!=nullptr;
+    const auto prof_start=std::chrono::steady_clock::now();
     Require(tx.active,"no active forward batch transaction");
     Require(keep<=tx.tokens.size(),"commit prefix exceeds batch");
     const auto start=tx.start;
@@ -1176,11 +1264,26 @@ struct ForwardSession::Impl {
       tx.active=false;
       return;
     }
+    auto after_restore=prof_start;
+    auto after_replay=prof_start;
     if(keep<B) {
       RestoreTargetCheckpoint(start,B);
+      after_restore=std::chrono::steady_clock::now();
+      if(prof) for(const auto& g:model.gpu) if(g) g->ProfileBegin();
       ForwardBatchResult replay;
       RunBatchCore(std::span<const std::uint32_t>(tx.tokens.data(),keep),
                    start,false,replay);
+      after_replay=std::chrono::steady_clock::now();
+      if(prof) {
+        const auto ms=[](auto a,auto b){
+          return std::chrono::duration<double,std::milli>(b-a).count();
+        };
+        for(const auto& g:model.gpu) if(g) g->ProfileFinish("replay",keep,B);
+        std::fprintf(stderr,
+            "NemoChonk batch profile label=replay keep=%zu batch=%zu restore_ms=%.3f replay_ms=%.3f\n",
+            keep,B,ms(prof_start,after_restore),ms(after_restore,after_replay));
+        std::fflush(stderr);
+      }
       tx.hidden=std::move(replay.hidden);
     }
     SyncMtpCommit(keep,start);
@@ -1189,6 +1292,14 @@ struct ForwardSession::Impl {
     pos=start+keep;
     valid=true;
     tx.active=false;
+    if(prof) {
+      const auto ms=std::chrono::duration<double,std::milli>(
+          std::chrono::steady_clock::now()-prof_start).count();
+      std::fprintf(stderr,
+          "NemoChonk batch profile label=commit keep=%zu batch=%zu total_ms=%.3f\n",
+          keep,B,ms);
+      std::fflush(stderr);
+    }
   }
   void RollbackBatch() {
     auto& model=*parent->impl_;
@@ -1207,6 +1318,7 @@ struct ForwardSession::Impl {
     const auto& c=model.c;
     const bool prof=std::getenv("NEMOCHONK_PROFILE")!=nullptr;
     const auto profile_start=std::chrono::steady_clock::now();
+    if(prof) for(const auto& g:model.gpu) if(g) g->ProfileBegin();
     Require(valid&&pos<model.options.context&&token<c.vocab,"invalid token or session position");
     valid=false; // On a partial kernel failure, force Reset rather than reusing corrupt state.
     const auto current_position=pos;
@@ -1239,6 +1351,7 @@ struct ForwardSession::Impl {
     }
     ++pos;valid=true;
     if(prof) {
+      for(const auto& g:model.gpu) if(g) g->ProfileFinish("advance",current_position,1);
       const auto ms=std::chrono::duration<double,std::milli>(
           std::chrono::steady_clock::now()-profile_start).count();
       std::fprintf(stderr,"NemoChonk decode profile advance position=%zu ms=%.3f\n",

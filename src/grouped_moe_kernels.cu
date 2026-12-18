@@ -149,6 +149,7 @@ __global__ void histogram_kernel(const int* ids, int* counts, int assignments,
 
 __device__ int scan256(int value, int* sh) {
   const int t = threadIdx.x;
+  __syncthreads();
   sh[t] = value;
   __syncthreads();
   for (int s = 1; s < kThreads; s <<= 1) {

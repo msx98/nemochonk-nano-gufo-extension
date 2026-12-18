@@ -438,6 +438,175 @@ int launch_gemv_tn(const Call& a) {
   }
   return int(RT(GetLastError)());
 }
+template<int B>
+__global__ void gemv_batch_opt(Call a) {
+  const int rows = int(a.n[0]), cols = int(a.n[1]);
+  const int lane = threadIdx.x & 31;
+  const int row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+  if (row >= rows) return;
+  const auto* w = P<uint16_t>(a, 0) + int64_t(row) * cols;
+  const auto* x = P<float>(a, 1);
+  auto* out = P<float>(a, 2);
+  float acc[B];
+  #pragma unroll
+  for (int b = 0; b < B; ++b) acc[b] = 0.f;
+  if ((cols & 7) == 0 && (reinterpret_cast<std::uintptr_t>(w) & 15u) == 0) {
+    const auto* wv = reinterpret_cast<const uint4*>(w);
+    const int nvec = cols / 8;
+    for (int i = lane; i < nvec; i += 32) {
+      const uint4 raw = wv[i];
+      const uint16_t* e = reinterpret_cast<const uint16_t*>(&raw);
+      const int base = i * 8;
+      #pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        const float wf = bf16(e[j]);
+        #pragma unroll
+        for (int b = 0; b < B; ++b)
+          acc[b] = fmaf(wf, x[size_t(b) * cols + base + j], acc[b]);
+      }
+    }
+  } else {
+    for (int i = lane; i < cols; i += 32) {
+      const float wf = bf16(w[i]);
+      #pragma unroll
+      for (int b = 0; b < B; ++b)
+        acc[b] = fmaf(wf, x[size_t(b) * cols + i], acc[b]);
+    }
+  }
+#if defined(__HIPCC__)
+  constexpr unsigned long long shfl_mask = ~0ull;
+#else
+  constexpr unsigned shfl_mask = 0xffffffffu;
+#endif
+  #pragma unroll
+  for (int b = 0; b < B; ++b) {
+    for (int off = 16; off > 0; off >>= 1)
+      acc[b] += __shfl_down_sync(shfl_mask, acc[b], off, 32);
+    if (lane == 0) out[size_t(b) * rows + row] = acc[b];
+  }
+}
+template<int B>
+__global__ void gemv_tn_batch_scalar(Call a, int splits) {
+  const int rows = int(a.n[0]), cols = int(a.n[1]);
+  const int c = int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x);
+  if (c >= rows) return;
+  const int sp = splits > 1 ? int(blockIdx.y) : 0;
+  const int k0 = splits > 1 ? int(int64_t(sp) * cols / splits) : 0;
+  const int k1 = splits > 1 ? int(int64_t(sp + 1) * cols / splits) : cols;
+  const auto* wt = P<uint16_t>(a, 0);
+  const auto* x = P<float>(a, 1);
+  float acc[B];
+  #pragma unroll
+  for (int b = 0; b < B; ++b) acc[b] = 0.f;
+  for (int k = k0; k < k1; ++k) {
+    const uint32_t u = uint32_t(wt[int64_t(k) * rows + c]) << 16;
+    const float wf = __uint_as_float(u);
+    #pragma unroll
+    for (int b = 0; b < B; ++b)
+      acc[b] = fmaf(wf, x[size_t(b) * cols + k], acc[b]);
+  }
+  if (splits > 1) {
+    float* part = P<float>(a, 3);
+    #pragma unroll
+    for (int b = 0; b < B; ++b)
+      part[(size_t(sp) * B + b) * rows + c] = acc[b];
+  } else {
+    float* out = P<float>(a, 2);
+    #pragma unroll
+    for (int b = 0; b < B; ++b) out[size_t(b) * rows + c] = acc[b];
+  }
+}
+template<int B>
+__global__ void gemv_tn_batch_vec(Call a, int splits) {
+  const int rows = int(a.n[0]), cols = int(a.n[1]);
+  const int c = (int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x)) * 8;
+  if (c >= rows) return;
+  const int sp = splits > 1 ? int(blockIdx.y) : 0;
+  const int k0 = splits > 1 ? int(int64_t(sp) * cols / splits) : 0;
+  const int k1 = splits > 1 ? int(int64_t(sp + 1) * cols / splits) : cols;
+  const auto* wt = P<uint16_t>(a, 0);
+  const auto* x = P<float>(a, 1);
+  float acc[B][8];
+  #pragma unroll
+  for (int b = 0; b < B; ++b)
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) acc[b][j] = 0.f;
+  for (int k = k0; k < k1; ++k) {
+    const uint4 raw = *reinterpret_cast<const uint4*>(wt + int64_t(k) * rows + c);
+    const uint16_t* e = reinterpret_cast<const uint16_t*>(&raw);
+    float xb[B];
+    #pragma unroll
+    for (int b = 0; b < B; ++b) xb[b] = x[size_t(b) * cols + k];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const float wf = __uint_as_float(uint32_t(e[j]) << 16);
+      #pragma unroll
+      for (int b = 0; b < B; ++b) acc[b][j] = fmaf(wf, xb[b], acc[b][j]);
+    }
+  }
+  if (splits > 1) {
+    float* part = P<float>(a, 3);
+    #pragma unroll
+    for (int b = 0; b < B; ++b) {
+      float* dst = part + (size_t(sp) * B + b) * rows + c;
+      #pragma unroll
+      for (int j = 0; j < 8; ++j) dst[j] = acc[b][j];
+    }
+  } else {
+    float* out = P<float>(a, 2);
+    #pragma unroll
+    for (int b = 0; b < B; ++b) {
+      float* dst = out + size_t(b) * rows + c;
+      #pragma unroll
+      for (int j = 0; j < 8; ++j) dst[j] = acc[b][j];
+    }
+  }
+}
+__global__ void gemv_tn_batch_reduce(Call a, int splits) {
+  const int rows = int(a.n[0]), batch = int(a.n[2]);
+  const int64_t total = int64_t(rows) * batch;
+  const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= total) return;
+  const int b = int(i / rows);
+  const int c = int(i - int64_t(b) * rows);
+  const auto* part = P<float>(a, 3);
+  float v = 0.f;
+  for (int s = 0; s < splits; ++s) v += part[(size_t(s) * batch + b) * rows + c];
+  P<float>(a, 2)[i] = v;
+}
+template<int B>
+int launch_gemv_tn_batch_b(const Call& a, int splits) {
+  const int rows = int(a.n[0]);
+  const bool vec = rows >= 16384 && (rows & 7) == 0 &&
+      (reinterpret_cast<std::uintptr_t>(a.p[0]) & 15u) == 0;
+  const int cb = vec ? (rows / 8 + 127) / 128 : (rows + 127) / 128;
+  if (splits <= 1) {
+    if (vec) gemv_tn_batch_vec<B><<<cb, 128>>>(a, splits);
+    else gemv_tn_batch_scalar<B><<<cb, 128>>>(a, splits);
+  } else {
+    if (a.p[3] == nullptr) return -1;
+    if (vec) gemv_tn_batch_vec<B><<<dim3(cb, splits), 128>>>(a, splits);
+    else gemv_tn_batch_scalar<B><<<dim3(cb, splits), 128>>>(a, splits);
+    const int64_t total = int64_t(rows) * B;
+    gemv_tn_batch_reduce<<<int((total + 255) / 256), 256>>>(a, splits);
+  }
+  return int(RT(GetLastError)());
+}
+int launch_gemv_tn_batch(const Call& a) {
+  if (a.n[0] <= 0 || a.n[1] <= 0 || a.n[2] <= 0 || a.n[2] > 8) return -1;
+  const int splits = nemochonk::gpu::GemvTransposedSplits(a.n[0]);
+  switch (int(a.n[2])) {
+    case 1: return launch_gemv_tn_batch_b<1>(a, splits);
+    case 2: return launch_gemv_tn_batch_b<2>(a, splits);
+    case 3: return launch_gemv_tn_batch_b<3>(a, splits);
+    case 4: return launch_gemv_tn_batch_b<4>(a, splits);
+    case 5: return launch_gemv_tn_batch_b<5>(a, splits);
+    case 6: return launch_gemv_tn_batch_b<6>(a, splits);
+    case 7: return launch_gemv_tn_batch_b<7>(a, splits);
+    case 8: return launch_gemv_tn_batch_b<8>(a, splits);
+    default: return -1;
+  }
+}
 __global__ void relu(Call a) {
   int i=blockIdx.x*blockDim.x+threadIdx.x;
   if(i<a.n[0]) P<float>(a,0)[i]=relu2(P<float>(a,0)[i],a.f[0]);
@@ -700,11 +869,32 @@ template<bool Down> __global__ void expert(Call a) {
   const auto* scales=(Down?p.down_scale:p.up_scale)+size_t(row)*(cols/32);
   const auto* x=P<float>(a,2)+(Down?size_t(slot)*cols:0);
   float z=0;
-  for(int i=lane;i<cols/2;i+=32) {
-    const uint8_t wb=w[i];
-    const float scale=__uint_as_float(uint32_t(scales[i>>4])<<23);
-    z=fmaf(e2m1(wb&15)*scale,x[2*i],z);
-    z=fmaf(e2m1(wb>>4)*scale,x[2*i+1],z);
+  if((cols&31)==0&&(reinterpret_cast<std::uintptr_t>(w)&15u)==0) {
+    const int groups=cols/32;
+    for(int g=lane;g<groups;g+=32) {
+      const uint4 raw=*reinterpret_cast<const uint4*>(w+size_t(g)*16);
+      const float scale=__uint_as_float(uint32_t(scales[g])<<23);
+      const std::uint32_t words[4]={raw.x,raw.y,raw.z,raw.w};
+      const float* xg=x+size_t(g)*32;
+      #pragma unroll
+      for(int wi=0;wi<4;++wi) {
+        const std::uint32_t word=words[wi];
+        #pragma unroll
+        for(int b=0;b<4;++b) {
+          const std::uint8_t byte=std::uint8_t((word>>(b*8))&255u);
+          const int k=wi*8+b*2;
+          z=fmaf(e2m1(byte&15)*scale,xg[k],z);
+          z=fmaf(e2m1(byte>>4)*scale,xg[k+1],z);
+        }
+      }
+    }
+  } else {
+    for(int i=lane;i<cols/2;i+=32) {
+      const uint8_t wb=w[i];
+      const float scale=__uint_as_float(uint32_t(scales[i>>4])<<23);
+      z=fmaf(e2m1(wb&15)*scale,x[2*i],z);
+      z=fmaf(e2m1(wb>>4)*scale,x[2*i+1],z);
+    }
   }
 #if defined(__HIPCC__)
   constexpr unsigned long long shfl_mask = ~0ull;
@@ -1652,7 +1842,29 @@ extern "C" int nc_launch(int ordinal,int opcode,const Call* p) {
       if(st)return st;
       break;
     }
+    case Op::kGemvTnBatch: {
+      const int st=launch_gemv_tn_batch(a);
+      if(st)return st;
+      break;
+    }
     case Op::kPrepackMxfp8Tn: prepack_mxfp8_tn<<<blocks(a.n[0]*a.n[1]),T>>>(a);break;
+    case Op::kGemvBatch: {
+      if(a.n[0]<=0||a.n[1]<=0||a.n[2]<=0||a.n[2]>8) return -1;
+      const int warps=4;
+      const int grid=int((a.n[0]+warps-1)/warps);
+      switch(int(a.n[2])) {
+        case 1: gemv_batch_opt<1><<<grid,warps*32>>>(a);break;
+        case 2: gemv_batch_opt<2><<<grid,warps*32>>>(a);break;
+        case 3: gemv_batch_opt<3><<<grid,warps*32>>>(a);break;
+        case 4: gemv_batch_opt<4><<<grid,warps*32>>>(a);break;
+        case 5: gemv_batch_opt<5><<<grid,warps*32>>>(a);break;
+        case 6: gemv_batch_opt<6><<<grid,warps*32>>>(a);break;
+        case 7: gemv_batch_opt<7><<<grid,warps*32>>>(a);break;
+        case 8: gemv_batch_opt<8><<<grid,warps*32>>>(a);break;
+        default: return -1;
+      }
+      break;
+    }
     case Op::kPrepackMxfp8: prepack_mxfp8<<<blocks(a.n[0]*a.n[1]),T>>>(a);break;
     case Op::kCastBf16: cast_bf16<<<blocks(a.n[0]),T>>>(a);break;
     case Op::kQuantCastBf16: {

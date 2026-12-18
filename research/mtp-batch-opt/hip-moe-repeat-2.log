@@ -1,0 +1,7 @@
+MTP KERNEL BENCH backend=rocm:rocblas:bf16
+allocating synthetic expert weights
+moe B=1 grouped_ms=1.0853 scalar_ms=0.2599
+moe B=2 grouped_ms=2.2722 scalar_ms=0.6028
+moe B=3 grouped_ms=3.3317 scalar_ms=0.9150
+moe B=4 grouped_ms=4.0442 scalar_ms=1.2375
+MTP KERNEL BENCH PASS

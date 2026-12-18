@@ -349,7 +349,8 @@ struct MtpSession::Impl {
           c.heads * c.head_dim, c.kv_heads * c.head_dim,
           c.index_heads * c.index_dim, c.index_dim, c.index_heads})
         gemv_ws_bytes = std::max(gemv_ws_bytes,
-            gpu::GemvTransposedWorkspaceBytes(std::int64_t(rows)));
+            std::max(gpu::GemvTransposedWorkspaceBytes(std::int64_t(rows)),
+                     gpu::GemvTransposedBatchWorkspaceBytes(std::int64_t(rows), 8)));
     gemv_ws = g.Alloc(std::max<std::size_t>(4, gemv_ws_bytes));
     {
       auto& lg = model.GpuFor(model.lm_device);
@@ -462,6 +463,9 @@ struct MtpSession::Impl {
     const auto* scales = model.resident->Find(matrix + ".qscale_weight");
     Require(batch * cols <= b_xbf16.size / sizeof(std::uint16_t),
             "MTP batch bf16 scratch overflow");
+    const bool tn = model.options.mxfp8_rounding &&
+        model.options.dense_weights_prepacked &&
+        DenseGemmWeightName(matrix + ".weight") && g.DenseWeightTransposed();
     if (scales != nullptr && model.options.mxfp8_rounding) {
       Require(scales->device == model.mtp_device &&
                   scales->type == Dtype::kF32 && cols % 32 == 0 &&
@@ -477,15 +481,35 @@ struct MtpSession::Impl {
               {std::int64_t(rows), std::int64_t(cols), std::int64_t(batch)});
         return;
       }
+    }
+    if (model.mtp_device == Device::kRocm && batch <= 8) {
+      if (scales != nullptr && model.options.mxfp8_rounding) {
+        Quant(input, b_quant.ptr(), batch * cols);
+        input = b_quant.ptr();
+      }
+      if (tn) {
+        Require(gpu::GemvTransposedBatchWorkspaceBytes(
+                    std::int64_t(rows), int(batch)) <= gemv_ws.size,
+                "MTP gemv batch workspace overflow");
+        g.Run(Op::kGemvTnBatch, {t.ptr, input, output, gemv_ws.ptr()},
+              {std::int64_t(rows), std::int64_t(cols),
+               std::int64_t(batch)});
+      } else {
+        g.Run(Op::kGemvBatch, {t.ptr, input, output, nullptr},
+              {std::int64_t(rows), std::int64_t(cols),
+               std::int64_t(batch)});
+      }
+      return;
+    }
+    Require(batch * cols <= b_xbf16.size / sizeof(std::uint16_t),
+            "MTP batch bf16 scratch overflow");
+    if (scales != nullptr && model.options.mxfp8_rounding) {
       g.Run(Op::kQuantCastBf16, {input, b_xbf16.ptr()},
             {std::int64_t(batch * cols)});
     } else {
       g.Run(Op::kCastBf16, {input, b_xbf16.ptr()},
             {std::int64_t(batch * cols)});
     }
-    const bool tn = model.options.mxfp8_rounding &&
-        model.options.dense_weights_prepacked &&
-        DenseGemmWeightName(matrix + ".weight") && g.DenseWeightTransposed();
     g.Run(tn ? Op::kGemmTn : Op::kGemm,
           {t.ptr, b_xbf16.ptr(), output, nullptr},
           {std::int64_t(rows), std::int64_t(cols), std::int64_t(batch)});

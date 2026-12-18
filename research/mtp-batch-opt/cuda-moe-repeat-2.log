@@ -1,0 +1,7 @@
+MTP KERNEL BENCH backend=cuda:cublas:bf16
+allocating synthetic expert weights
+moe B=1 grouped_ms=0.4358 scalar_ms=0.3654
+moe B=2 grouped_ms=0.5470 scalar_ms=0.7297
+moe B=3 grouped_ms=0.6746 scalar_ms=1.8609
+moe B=4 grouped_ms=0.8706 scalar_ms=5.0470
+MTP KERNEL BENCH PASS

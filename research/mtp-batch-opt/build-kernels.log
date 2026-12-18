@@ -1,0 +1,62 @@
+/app/gufo/worktrees/ext-mtp/src/device_kernels.cu:1068:45: warning: ignoring return value of type 'hipError_t' declared with 'nodiscard' attribute [-Wunused-value]
+ 1068 |   for (auto& e : g_profile[ordinal].events) RT(EventDestroy)(e.event);
+      |                                             ^~~~~~~~~~~~~~~~~~~~~~~~~
+/app/gufo/worktrees/ext-mtp/src/device_kernels.cu:10:15: note: expanded from macro 'RT'
+   10 | #define RT(x) hip##x
+      |               ^
+<scratch space>:205:1: note: expanded from here
+  205 | hipEventDestroy
+      | ^
+/app/gufo/worktrees/ext-mtp/src/device_kernels.cu:1101:30: warning: ignoring return value of type 'hipError_t' declared with 'nodiscard' attribute [-Wunused-value]
+ 1101 |       for (auto& e : events) RT(EventDestroy)(e.event);
+      |                              ^~~~~~~~~~~~~~~~~~~~~~~~~
+/app/gufo/worktrees/ext-mtp/src/device_kernels.cu:10:15: note: expanded from macro 'RT'
+   10 | #define RT(x) hip##x
+      |               ^
+<scratch space>:220:1: note: expanded from here
+  220 | hipEventDestroy
+      | ^
+/app/gufo/worktrees/ext-mtp/src/device_kernels.cu:1108:26: warning: ignoring return value of type 'hipError_t' declared with 'nodiscard' attribute [-Wunused-value]
+ 1108 |   for (auto& e : events) RT(EventDestroy)(e.event);
+      |                          ^~~~~~~~~~~~~~~~~~~~~~~~~
+/app/gufo/worktrees/ext-mtp/src/device_kernels.cu:10:15: note: expanded from macro 'RT'
+   10 | #define RT(x) hip##x
+      |               ^
+<scratch space>:221:1: note: expanded from here
+  221 | hipEventDestroy
+      | ^
+3 warnings generated when compiling for gfx1151.
+/app/gufo/worktrees/ext-mtp/src/device_kernels.cu:1068:45: warning: ignoring return value of type 'hipError_t' declared with 'nodiscard' attribute [-Wunused-value]
+ 1068 |   for (auto& e : g_profile[ordinal].events) RT(EventDestroy)(e.event);
+      |                                             ^~~~~~~~~~~~~~~~~~~~~~~~~
+/app/gufo/worktrees/ext-mtp/src/device_kernels.cu:10:15: note: expanded from macro 'RT'
+   10 | #define RT(x) hip##x
+      |               ^
+<scratch space>:204:1: note: expanded from here
+  204 | hipEventDestroy
+      | ^
+/app/gufo/worktrees/ext-mtp/src/device_kernels.cu:1101:30: warning: ignoring return value of type 'hipError_t' declared with 'nodiscard' attribute [-Wunused-value]
+ 1101 |       for (auto& e : events) RT(EventDestroy)(e.event);
+      |                              ^~~~~~~~~~~~~~~~~~~~~~~~~
+/app/gufo/worktrees/ext-mtp/src/device_kernels.cu:10:15: note: expanded from macro 'RT'
+   10 | #define RT(x) hip##x
+      |               ^
+<scratch space>:219:1: note: expanded from here
+  219 | hipEventDestroy
+      | ^
+/app/gufo/worktrees/ext-mtp/src/device_kernels.cu:1108:26: warning: ignoring return value of type 'hipError_t' declared with 'nodiscard' attribute [-Wunused-value]
+ 1108 |   for (auto& e : events) RT(EventDestroy)(e.event);
+      |                          ^~~~~~~~~~~~~~~~~~~~~~~~~
+/app/gufo/worktrees/ext-mtp/src/device_kernels.cu:10:15: note: expanded from macro 'RT'
+   10 | #define RT(x) hip##x
+      |               ^
+<scratch space>:220:1: note: expanded from here
+  220 | hipEventDestroy
+      | ^
+3 warnings generated when compiling for host.
+/app/gufo/worktrees/ext-mtp/src/grouped_moe_kernels.cu(128): warning #177-D: function "<unnamed>::decode_weight" was declared but never referenced
+  __attribute__((device)) float decode_weight(std::uint8_t packed, std::uint8_t scale,
+                                ^
+
+Remark: The warnings can be suppressed with "-diag-suppress <warning-number>"
+
