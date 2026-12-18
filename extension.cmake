@@ -1,6 +1,6 @@
 gufo_extension_target(
   NAME gufo_nemochonk
-  SOURCES src/checkpoint.cpp src/reference.cpp src/residency.cpp src/registration.cpp
+  SOURCES src/checkpoint.cpp src/reference.cpp src/residency.cpp src/registration.cpp src/tool_dialect.cpp
   LINK_LIBRARIES gufo_ext_runtime
 )
 

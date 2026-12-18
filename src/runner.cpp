@@ -569,6 +569,10 @@ class NemoRunner final : public gufo::ext::HipTextModelRunner {
     return chat_template::ReasoningDelimiters();
   }
 
+  [[nodiscard]] std::string ToolDialectId() const override {
+    return "mistral";
+  }
+
   [[nodiscard]] gufo::ext::InitialOutputState InitialOutputState(
       const gufo::ext::ChatRequest& request) const override {
     return chat_template::InitialOutputState(request);

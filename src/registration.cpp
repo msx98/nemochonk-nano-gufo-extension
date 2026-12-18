@@ -1,3 +1,8 @@
-#include <gufo/ext/registry.hpp>
+#include "tool_dialect.hpp"
 
-void nemochonk_register(gufo::ext::Registry&) {}
+#include <gufo/ext/registry.hpp>
+#include <gufo/ext/text.hpp>
+
+void nemochonk_register(gufo::ext::Registry&) {
+  gufo::ext::RegisterToolDialect(nemochonk::MakeMistralToolDialect());
+}
