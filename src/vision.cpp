@@ -287,7 +287,7 @@ struct VisionTower::Impl {
     return it->second.ptr;
   }
 
-  void LoadLocked() {
+  void LoadLocked(const VisionProgress& progress = {}) {
     if (loaded) return;
     const char* leaf = options.device == Device::kRocm ? "libnemochonk_vision_hip.so"
                                                        : "libnemochonk_vision_cuda.so";
@@ -335,16 +335,23 @@ struct VisionTower::Impl {
       allocator = MakeCudaAllocator(options.ordinal);
     }
     Require(bool(allocator.allocate) && bool(allocator.upload), "allocator unavailable");
+    if (progress) progress("vision_load", 0, total);
     auto allocation = allocator.allocate(total);
     Require(bool(allocation), "vision weight allocation failed");
     std::unordered_map<std::string, WeightRef> loaded_refs;
     loaded_refs.reserve(items.size());
     std::vector<std::uint8_t> staging;
     const auto base = reinterpret_cast<std::uintptr_t>(allocation.get());
+    std::size_t reported = 0;
     for (const auto& item : items) {
       staging.resize(static_cast<std::size_t>(item.view->size_bytes));
       checkpoint.Read(*item.view, 0, staging);
       allocator.upload(allocation.get(), item.offset, staging);
+      const auto done = item.offset + AlignBytes(item.view->size_bytes);
+      if (progress && done < total && done - reported >= (64u << 20)) {
+        progress("vision_load", done, total);
+        reported = done;
+      }
       loaded_refs.emplace(item.name, WeightRef{reinterpret_cast<void*>(base + item.offset),
                                                static_cast<std::size_t>(item.view->size_bytes)});
     }
@@ -354,6 +361,7 @@ struct VisionTower::Impl {
     kernels = std::move(new_kernels);
     loaded_bytes = total;
     loaded = true;
+    if (progress) progress("vision_load", total, total);
   }
 
   void UnloadLocked() {
@@ -367,8 +375,9 @@ struct VisionTower::Impl {
     allocator = DeviceAllocator{};
   }
 
-  VisionResult EncodeLocked(const PreparedImage& image) {
-    LoadLocked();
+  VisionResult EncodeLocked(const PreparedImage& image, const VisionProgress& progress) {
+    LoadLocked(progress);
+    if (progress) progress("vision_encode", 0, VisionSpec::kLayers);
     const auto& grid = image.grid;
     Require(grid.width > 0 && grid.height > 0 && grid.patch_rows > 0 &&
                 grid.patch_cols > 0 && grid.patch_rows % 2 == 0 && grid.patch_cols % 2 == 0,
@@ -420,7 +429,12 @@ struct VisionTower::Impl {
       Check(k.silu_mul(ord, ptr(plan.gate), ptr(plan.up), ptr(plan.gate), tokens * 6144));
       gemm(ptr(plan.gate), p + "feed_forward.w2.weight", ptr(plan.tmp), tokens, 2048, 6144);
       Check(k.add(ord, ptr(plan.x), ptr(plan.tmp), tokens * 2048));
+      if (progress) {
+        Check(k.sync(ord));
+        progress("vision_encode", layer + 1, VisionSpec::kLayers);
+      }
     }
+    if (progress) progress("vision_project", 0, 1);
     norm(ptr(plan.x), ptr(plan.x), "pre_mm_projector_norm.weight", tokens, 2048);
     Check(k.merge_pack(ord, ptr(plan.x), ptr(plan.gate), grid.patch_rows, grid.patch_cols, 2048));
     gemm(ptr(plan.gate), "patch_merger.merging_layer.weight", ptr(plan.tmp), merged, 2048, 8192);
@@ -433,6 +447,7 @@ struct VisionTower::Impl {
     result.embeddings.resize(static_cast<std::size_t>(merged) * 3072);
     Check(k.download(ord, result.embeddings.data(), ptr(plan.tmp),
                      result.embeddings.size() * sizeof(float)));
+    if (progress) progress("vision_project", 1, 1);
     return result;
   }
 };
@@ -460,9 +475,9 @@ void VisionTower::Unload() {
   impl_->UnloadLocked();
 }
 
-VisionResult VisionTower::Encode(const PreparedImage& image) {
+VisionResult VisionTower::Encode(const PreparedImage& image, const VisionProgress& progress) {
   std::lock_guard lock(impl_->mutex);
-  return impl_->EncodeLocked(image);
+  return impl_->EncodeLocked(image, progress);
 }
 
 VisionResult VisionTower::EncodeRgb8(const std::uint8_t* rgb, int width, int height) {

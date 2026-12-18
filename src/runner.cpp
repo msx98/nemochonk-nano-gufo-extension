@@ -789,7 +789,7 @@ class NemoRunner final : public gufo::ext::HipTextModelRunner {
       for (const auto& image : value.prompt()->images) {
         const std::size_t image_end = image->first + image->tokens;
         if (image_end <= offset || image->first >= end) continue;
-        const auto& embeddings = EncodedImage(*image);
+        const auto& embeddings = EncodedImage(*image, value.auxiliary_progress());
         const auto cols = static_cast<std::size_t>(image->grid.token_cols);
         const std::size_t row_width = cols + 1;
         const std::size_t lo = std::max(offset, image->first);
@@ -967,7 +967,7 @@ class NemoRunner final : public gufo::ext::HipTextModelRunner {
   }
 
  private:
-  VisionResult EncodeVision(const PreparedImage& image) const {
+  VisionResult EncodeVision(const PreparedImage& image, const VisionProgress& progress) const {
     // Hold the lock through the entire encode and optional unload: multiple
     // sessions may share the tower. Image embeddings live independently.
     std::lock_guard lock(vision_mutex_);
@@ -983,7 +983,7 @@ class NemoRunner final : public gufo::ext::HipTextModelRunner {
           "vision", "event=lazy_create checkpoint=" + checkpoint_.string() +
                         " kernel_directory=" + kernel_directory_.string());
     }
-    auto result = vision_->Encode(image);
+    auto result = vision_->Encode(image, progress);
     // The scheduler's cache/session admission needs room for the next request.
     // On UMA, keeping 3.1 GiB of tower weights plus the max-image workspace
     // resident can leave it below the host reserve even though encode succeeds.
@@ -991,7 +991,9 @@ class NemoRunner final : public gufo::ext::HipTextModelRunner {
         gufo::ext::kHostSnapshotHeadroomBytes + (std::uint64_t{1} << 30);
     const auto before = gufo::ext::HostAvailableBytes();
     if (before < kVisionRetainHeadroom) {
+      if (progress) progress("vision_unload", 0, 1);
       vision_->Unload();
+      if (progress) progress("vision_unload", 1, 1);
       gufo::server::Logger::Info(
           "vision", "event=release_under_pressure host_available_before=" +
                         std::to_string(before) + " host_available_after=" +
@@ -999,10 +1001,10 @@ class NemoRunner final : public gufo::ext::HipTextModelRunner {
     }
     return result;
   }
-  const std::vector<float>& EncodedImage(const NemoPromptImage& image) const {
+  const std::vector<float>& EncodedImage(const NemoPromptImage& image, const VisionProgress& progress) const {
     std::lock_guard lock(image.mutex);
     if (!image.encoded) {
-      auto result = EncodeVision(image.prepared);
+      auto result = EncodeVision(image.prepared, progress);
       const auto expected = image.image_tokens * model_->config().dim;
       if (result.embeddings.size() != expected ||
           result.grid.token_rows != image.grid.token_rows ||

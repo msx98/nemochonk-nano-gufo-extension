@@ -4,6 +4,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
+#include <string_view>
 #include <memory>
 #include <vector>
 
@@ -63,6 +65,8 @@ struct VisionResult {
   std::vector<float> embeddings;
 };
 
+using VisionProgress = std::function<void(std::string_view, std::size_t, std::size_t)>;
+
 class VisionTower {
  public:
   explicit VisionTower(VisionOptions options);
@@ -74,7 +78,7 @@ class VisionTower {
   std::size_t loaded_bytes() const;
   void Load();
   void Unload();
-  VisionResult Encode(const PreparedImage& image);
+  VisionResult Encode(const PreparedImage& image, const VisionProgress& progress = {});
   VisionResult EncodeRgb8(const std::uint8_t* rgb, int width, int height);
 
  private:
