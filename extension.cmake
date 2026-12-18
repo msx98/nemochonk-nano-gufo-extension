@@ -12,6 +12,7 @@ gufo_extension_target(
     src/mtp.cpp
     src/provider.cpp
     src/runner.cpp
+    src/chat_template.cpp
     src/vision.cpp
     src/tokenizer.cpp
     src/pretokenizer.cpp

@@ -1,4 +1,5 @@
 #include "runner.hpp"
+#include "chat_template.hpp"
 #include "forward.hpp"
 #include "tokenizer.hpp"
 #include "vision.hpp"
@@ -559,45 +560,26 @@ class NemoRunner final : public gufo::ext::HipTextModelRunner {
     return tokenizer_->Encode(text, false);
   }
 
+  [[nodiscard]] gufo::ext::ReasoningTags ReasoningBudgetTags() const override {
+    return chat_template::ReasoningBudgetTags();
+  }
+
+  [[nodiscard]] gufo::ext::ReasoningMarkup ReasoningDelimiters()
+      const override {
+    return chat_template::ReasoningDelimiters();
+  }
+
+  [[nodiscard]] gufo::ext::InitialOutputState InitialOutputState(
+      const gufo::ext::ChatRequest& request) const override {
+    return chat_template::InitialOutputState(request);
+  }
+
   [[nodiscard]] std::optional<std::vector<TextRunnerToken>> RenderAndTokenize(
       const gufo::ext::ChatRequest& request) const override {
-    if (request.messages.empty()) return std::nullopt;
-    if (request.messages.size() == 1 &&
-        request.messages.front().role == gufo::ext::ChatRole::kUser) {
-      std::vector<TextRunnerToken> tokens;
-      tokens.push_back(1);
-      tokens.push_back(3);
-      const auto body =
-          tokenizer_->Encode(request.messages.front().content, false);
-      tokens.insert(tokens.end(), body.begin(), body.end());
-      tokens.push_back(4);
-      return tokens;
-    }
-    std::string prompt;
-    bool first = true;
-    for (const auto& message : request.messages) {
-      if (message.role == gufo::ext::ChatRole::kAssistant) {
-        prompt += message.content;
-        prompt += "</s>";
-        continue;
-      }
-      if (message.role == gufo::ext::ChatRole::kSystem) {
-        prompt += "[SYSTEM_PROMPT]";
-        prompt += message.content;
-        prompt += "[/SYSTEM_PROMPT]";
-        continue;
-      }
-      prompt += "[INST]";
-      prompt += message.content;
-      prompt += "[/INST]";
-      first = false;
-    }
-    std::vector<TextRunnerToken> tokens;
-    tokens.push_back(1);
-    const auto body = tokenizer_->Encode(prompt, true);
-    tokens.insert(tokens.end(), body.begin(), body.end());
-    (void)first;
-    return tokens;
+    const auto rendered =
+        chat_template::RenderAndTokenize(*tokenizer_, request);
+    if (!rendered) return std::nullopt;
+    return std::vector<TextRunnerToken>(rendered->begin(), rendered->end());
   }
 
   [[nodiscard]] std::optional<gufo::ext::TextPreparedPrompt> PreparePrompt(
@@ -647,23 +629,27 @@ class NemoRunner final : public gufo::ext::HipTextModelRunner {
           image->digest = hash.Finish();
           return image;
         };
+    std::vector<chat_template::Piece> pieces;
+    if (!chat_template::Render(request, &pieces, nullptr))
+      return std::nullopt;
     std::vector<std::shared_ptr<NemoPromptImage>> images;
     std::vector<TextRunnerToken> tokens;
-    auto append_text = [&](std::string_view text, bool parse_special) {
-      const auto body = tokenizer_->Encode(text, parse_special);
+    auto append_text = [&](std::string_view text) {
+      const auto body = tokenizer_->Encode(text, false);
       tokens.insert(tokens.end(), body.begin(), body.end());
     };
     auto append_content = [&](const gufo::ext::ChatMessage& message,
-                              bool parse_special) {
-      std::size_t cursor = 0;
+                              std::size_t begin, std::size_t end) {
+      std::size_t cursor = std::min(begin, message.content.size());
+      const std::size_t limit = std::min(end, message.content.size());
       for (const auto& part : message.images) {
         const auto at = std::min(part.offset, message.content.size());
         if (at < cursor)
           throw std::invalid_argument("image offsets must be ascending");
+        if (at > limit) break;
         if (at > cursor)
-          append_text(
-              std::string_view(message.content).substr(cursor, at - cursor),
-              parse_special);
+          append_text(std::string_view(message.content)
+                          .substr(cursor, at - cursor));
         auto image = make_image(part);
         image->first = tokens.size();
         const auto placeholders = PlaceholderTokens(image->grid);
@@ -673,31 +659,18 @@ class NemoRunner final : public gufo::ext::HipTextModelRunner {
         images.push_back(std::move(image));
         cursor = at;
       }
-      if (cursor < message.content.size())
-        append_text(std::string_view(message.content).substr(cursor),
-                    parse_special);
+      if (cursor < limit)
+        append_text(std::string_view(message.content)
+                        .substr(cursor, limit - cursor));
     };
-    if (request.messages.size() == 1 &&
-        request.messages.front().role == gufo::ext::ChatRole::kUser) {
-      tokens.push_back(1);
-      tokens.push_back(3);
-      append_content(request.messages.front(), false);
-      tokens.push_back(4);
-    } else {
-      tokens.push_back(1);
-      for (const auto& message : request.messages) {
-        if (message.role == gufo::ext::ChatRole::kAssistant) {
-          append_content(message, true);
-          append_text("</s>", true);
-        } else if (message.role == gufo::ext::ChatRole::kSystem) {
-          append_text("[SYSTEM_PROMPT]", true);
-          append_content(message, true);
-          append_text("[/SYSTEM_PROMPT]", true);
-        } else {
-          append_text("[INST]", true);
-          append_content(message, true);
-          append_text("[/INST]", true);
-        }
+    for (const auto& piece : pieces) {
+      if (piece.kind == chat_template::PieceKind::kSpecial) {
+        tokens.push_back(chat_template::RequireSpecial(*tokenizer_, piece.text));
+      } else if (piece.kind == chat_template::PieceKind::kText) {
+        append_text(piece.text);
+      } else {
+        append_content(request.messages[piece.message_index], piece.begin,
+                       piece.end);
       }
     }
     auto context = std::make_shared<NemoPromptContext>();
