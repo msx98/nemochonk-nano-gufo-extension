@@ -18,15 +18,27 @@ double NowMs() {
 }
 float MaxDiff(const std::vector<float>& a, const std::vector<float>& b) {
   if (a.size() != b.size()) throw std::runtime_error("logit size mismatch");
-  float best = 0.f;
+  float best = 0.f, rel = 0.f;
   std::size_t bad = 0;
   for (std::size_t i = 0; i < a.size(); ++i) {
+    const float d = std::fabs(a[i] - b[i]);
+    const float scale = std::max({1.f, std::fabs(a[i]), std::fabs(b[i])});
     if (a[i] != b[i]) ++bad;
-    best = std::max(best, std::fabs(a[i] - b[i]));
+    best = std::max(best, d);
+    rel = std::max(rel, d / scale);
   }
   std::cout << "exact_equal=" << (bad == 0) << " differing=" << bad
-            << " max_abs_diff=" << best << "\n";
+            << " max_abs_diff=" << best << " max_rel_diff=" << rel << "\n";
   return best;
+}
+std::size_t ArgMax(const std::vector<float>& values);
+bool Close(const std::vector<float>& a, const std::vector<float>& b) {
+  if (a.size() != b.size()) return false;
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    const float scale = std::max({1.f, std::fabs(a[i]), std::fabs(b[i])});
+    if (std::fabs(a[i] - b[i]) > 1e-3f * scale) return false;
+  }
+  return ArgMax(a) == ArgMax(b);
 }
 std::size_t ArgMax(const std::vector<float>& values) {
   return std::size_t(std::max_element(values.begin(), values.end()) - values.begin());
@@ -47,7 +59,7 @@ int main() {
     auto model = nemochonk::ForwardModel::Open(options);
     std::cout << "opened_ms=" << NowMs() - open_start
               << " blocks=" << model->config().blocks.size() << "\n";
-    std::vector<std::uint32_t> tokens(64);
+    std::vector<std::uint32_t> tokens(70);
     tokens[0] = 1;
     tokens[1] = 3;
     std::uint32_t state = 123456789u;
@@ -83,15 +95,38 @@ int main() {
     std::cout << "token_vs_split: ";
     MaxDiff(token_logits, split_logits);
     std::cout << "argmax split=" << ArgMax(split_logits) << "\n";
+    auto boundary_session = model->NewSession();
+    const auto boundary_no = boundary_session->Prefill(all.first(64), false);
+    const auto boundary_logits = boundary_session->Prefill(all.subspan(64), true);
+    std::cout << "boundary_intermediate_logits=" << boundary_no.size()
+              << " position=" << boundary_session->position() << "\n";
+    std::cout << "token_vs_boundary: ";
+    MaxDiff(token_logits, boundary_logits);
+    std::cout << "argmax boundary=" << ArgMax(boundary_logits) << "\n";
+    auto single_session = model->NewSession();
+    const auto single_prefix = single_session->Prefill(all.first(64), false);
+    const auto single_mid = single_session->Prefill(all.subspan(64, 1), false);
+    const auto single_logits = single_session->Prefill(all.subspan(65), true);
+    std::cout << "single_chunk_logits=" << single_prefix.size() << ","
+              << single_mid.size() << " position=" << single_session->position()
+              << "\n";
+    std::cout << "token_vs_single: ";
+    MaxDiff(token_logits, single_logits);
+    std::cout << "argmax single=" << ArgMax(single_logits) << "\n";
     token_session->Reset();
     chunk_session->Reset();
     split_session->Reset();
+    boundary_session->Reset();
+    single_session->Reset();
     std::cout << "reset_positions=" << token_session->position() << ","
               << chunk_session->position() << "," << split_session->position()
-              << "\n";
-    if (MaxDiff(token_logits, chunk_logits) != 0.f ||
-        MaxDiff(token_logits, split_logits) != 0.f) {
-      std::cerr << "NONZERO LOGIT DIFFERENCE\n";
+              << "," << boundary_session->position() << ","
+              << single_session->position() << "\n";
+    if (!Close(token_logits, chunk_logits) ||
+        !Close(token_logits, split_logits) ||
+        !Close(token_logits, boundary_logits) ||
+        !Close(token_logits, single_logits)) {
+      std::cerr << "LOGIT TOLERANCE OR ARGMAX MISMATCH\n";
       return 1;
     }
     std::cout << "PREFILL FORWARD CHECK PASS\n";

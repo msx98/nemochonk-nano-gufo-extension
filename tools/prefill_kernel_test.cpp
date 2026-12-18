@@ -126,33 +126,61 @@ void TestGemm(int rows, int cols, int batch, bool scales) {
   }
   std::vector<float> x(std::size_t(batch) * cols);
   for (auto& value : x) value = dist(rng);
-  DeviceBuffer dw(weight.size() * 2), dx(x.size() * 4), dy(std::size_t(batch) * rows * 4);
+  DeviceBuffer dw(weight.size() * 2), dwr(weight.size() * 2);
+  DeviceBuffer dx(x.size() * 4), dq(x.size() * 4), dxb(x.size() * 2);
+  DeviceBuffer dy(std::size_t(batch) * rows * 4);
   DeviceBuffer ds(scale.empty() ? 4 : scale.size() * 4);
   dw.Upload(weight.data(), weight.size() * 2);
+  dwr.Upload(weight.data(), weight.size() * 2);
   dx.Upload(x.data(), x.size() * 4);
-  if (!scale.empty()) ds.Upload(scale.data(), scale.size() * 4);
-  Run(Op::kGemm, {dw.ptr, dx.ptr, dy.ptr, scales ? ds.ptr : nullptr},
-      {rows, cols, batch});
+  if (!scale.empty()) {
+    ds.Upload(scale.data(), scale.size() * 4);
+    Run(Op::kQuantRound, {dx.ptr, dq.ptr}, {std::int64_t(batch) * cols, 32}, {0.f});
+    Run(Op::kPrepackMxfp8, {dw.ptr, ds.ptr}, {rows, cols});
+  }
+  void* new_x = scales ? dq.ptr : dx.ptr;
+  Run(Op::kCastBf16, {new_x, dxb.ptr}, {std::int64_t(batch) * cols});
+  Run(Op::kGemm, {dw.ptr, dxb.ptr, dy.ptr, nullptr}, {rows, cols, batch});
   std::vector<float> got(std::size_t(batch) * rows);
   dy.Download(got.data(), got.size() * 4);
   std::vector<float> expected(std::size_t(batch) * rows);
+  std::vector<float> xhost(std::size_t(batch) * cols);
+  CheckHip(RuntimeDownload(xhost.data(), new_x, xhost.size() * 4), "download x");
   for (int t = 0; t < batch; ++t) {
     DeviceBuffer dt(rows * 4), tx(cols * 4);
     std::vector<float> y(rows);
-    tx.Upload(&x[std::size_t(t) * cols], cols * 4);
-    Run(Op::kGemv, {dw.ptr, tx.ptr, dt.ptr, scales ? ds.ptr : nullptr},
+    tx.Upload(&xhost[std::size_t(t) * cols], cols * 4);
+    Run(Op::kGemvScalar, {dwr.ptr, tx.ptr, dt.ptr, scales ? ds.ptr : nullptr},
         {rows, cols, 0});
     dt.Download(y.data(), rows * 4);
     for (int r = 0; r < rows; ++r) expected[std::size_t(t) * rows + r] = y[r];
   }
   const float diff = MaxDiff(got, expected);
-  if (diff != 0.f) {
+  float max_ref = 0.f, max_rel = 0.f;
+  bool argmax_ok = true;
+  for (int t = 0; t < batch; ++t) {
+    int best_got = 0, best_ref = 0;
+    for (int r = 0; r < rows; ++r) {
+      const float g = got[std::size_t(t) * rows + r];
+      const float e = expected[std::size_t(t) * rows + r];
+      max_ref = std::max(max_ref, std::fabs(e));
+      max_rel = std::max(max_rel, std::fabs(g - e) / std::max(1e-6f, std::fabs(e)));
+      if (g > got[std::size_t(t) * rows + best_got]) best_got = r;
+      if (e > expected[std::size_t(t) * rows + best_ref]) best_ref = r;
+    }
+    argmax_ok = argmax_ok && best_got == best_ref;
+  }
+  const float tolerance = scales ? 2e-3f * std::max(1.f, max_ref) : 3e-2f * std::max(1.f, max_ref);
+  if (diff > tolerance || !argmax_ok) {
     std::cerr << "gemm mismatch rows=" << rows << " cols=" << cols << " batch=" << batch
-              << " scales=" << scales << " diff=" << diff << "\n";
+              << " scales=" << scales << " max_abs=" << diff << " max_rel=" << max_rel
+              << " max_ref=" << max_ref << " tol=" << tolerance
+              << " argmax_ok=" << argmax_ok << "\n";
     std::exit(1);
   }
   std::cout << "PASS gemm rows=" << rows << " cols=" << cols << " batch=" << batch
-            << " scales=" << scales << " diff=0\n";
+            << " scales=" << scales << " max_abs=" << diff << " max_rel=" << max_rel
+            << " tol=" << tolerance << " argmax_ok=" << argmax_ok << "\n";
 }
 
 void TestWide() {

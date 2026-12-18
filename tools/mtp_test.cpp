@@ -175,6 +175,35 @@ int main(int argc, char** argv) {
       throw std::runtime_error("token change did not alter MTP logits");
     std::cout << "overwrite/rollback and token sensitivity checks passed"
               << std::endl;
+    // The cache-only batch must preserve both already-written rows and
+    // future draft logits relative to the scalar full-step implementation.
+    if (context >= 7 && embed_rows >= 10) {
+      session->Reset();
+      auto batched = model->NewSession();
+      const std::vector<std::uint32_t> ids{2,3,4,5,6};
+      std::vector<float> rows;
+      for (std::size_t i=0; i<ids.size(); ++i) {
+        const auto h = make_hidden(float(i)*0.17f);
+        rows.insert(rows.end(),h.begin(),h.end());
+        session->Step(h,ids[i],i,false,false,true);
+      }
+      batched->PrefillBatch(std::span(rows).first(2*config.dim),
+                            std::span(ids).first(2),0,2);
+      batched->PrefillBatch(std::span(rows).subspan(2*config.dim),
+                            std::span(ids).subspan(2),2,3);
+      const auto next = make_hidden(0.95f);
+      const auto expected = session->Step(next,7,5,true,true);
+      const auto actual = batched->Step(next,7,5,true,true);
+      double error=0, power=0;
+      for (std::size_t i=0;i<expected.logits.size();++i) {
+        const double d=expected.logits[i]-actual.logits[i];
+        error+=d*d; power+=double(expected.logits[i])*expected.logits[i];
+      }
+      const double rel=std::sqrt(error/std::max(power,1e-20));
+      std::cout<<"cache-only batch relative logits L2="<<rel<<std::endl;
+      if (!AllFinite(actual.logits)||rel>0.02||actual.token!=expected.token)
+        throw std::runtime_error("MTP cache-only batch continuation mismatch");
+    }
     std::cout << "MTP TEST PASS" << std::endl;
   } catch (const std::exception& error) {
     std::cerr << "ERROR: " << error.what() << std::endl;

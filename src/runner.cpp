@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -86,8 +87,10 @@ gufo::cache::Completion Immediate() {
 
 class EmptyAdapter final : public gufo::cache::Adapter {
  public:
-  EmptyAdapter(std::size_t snapshot_bytes, std::uint32_t max_context)
-      : snapshot_bytes_(snapshot_bytes), max_context_(max_context) {
+  EmptyAdapter(std::size_t snapshot_bytes, std::uint32_t max_context,
+               std::size_t prefill_chunk_tokens)
+      : snapshot_bytes_(snapshot_bytes), max_context_(max_context),
+        prefill_chunk_tokens_(prefill_chunk_tokens) {
     descriptor_.id = {1};
     descriptor_.layout_version = 1;
     descriptor_.kind = gufo::cache::ComponentKind::kPrivateState;
@@ -111,11 +114,13 @@ class EmptyAdapter final : public gufo::cache::Adapter {
   }
   gufo::cache::Identity CompatibilityIdentity() const override {
     gufo::cache::Identity identity{'n', 'e', 'm', 'o', 'c', 'h', 'o', 'n',
-                                   'k', 'v', '3'};
+                                   'k', 'v', '4'};
     for (unsigned i = 0; i < 8; ++i)
       identity.push_back(static_cast<std::uint8_t>(snapshot_bytes_ >> (8 * i)));
     for (unsigned i = 0; i < 4; ++i)
       identity.push_back(static_cast<std::uint8_t>(max_context_ >> (8 * i)));
+    for (unsigned i=0;i<4;++i)
+      identity.push_back(static_cast<std::uint8_t>(prefill_chunk_tokens_ >> (8*i)));
     return identity;
   }
   std::unique_ptr<gufo::cache::Slot> CreateSlot(
@@ -130,7 +135,7 @@ class EmptyAdapter final : public gufo::cache::Adapter {
     std::vector<gufo::cache::Rows> plan;
     if (end <= first) return plan;
     for (auto at = first; at < end;) {
-      at = std::min(end, at + kPrefillChunkTokens);
+      at = std::min(end, at + prefill_chunk_tokens_);
       plan.push_back(at);
     }
     return plan;
@@ -171,6 +176,7 @@ class EmptyAdapter final : public gufo::cache::Adapter {
  private:
   std::size_t snapshot_bytes_;
   std::uint32_t max_context_;
+  std::size_t prefill_chunk_tokens_;
   gufo::cache::ComponentDescriptor descriptor_;
 };
 
@@ -472,7 +478,7 @@ class NemoRunner final : public gufo::ext::HipTextModelRunner {
             },
         .scheduling =
             {
-                .pass_tokens = kPrefillChunkTokens,
+                .pass_tokens = model_->PrefillChunkTokens(),
                 .max_layer_groups = 1,
                 .max_yield_decode_width = 1,
             },
@@ -481,11 +487,12 @@ class NemoRunner final : public gufo::ext::HipTextModelRunner {
 
   [[nodiscard]] TextRunnerResourceClaim ResourceClaim() const override {
     const auto state = model_->StateBytes();
+    const auto scratch = model_->ScratchBytes();
     return {
         .resident_weights_bytes =
             model_->placement().rocm_bytes + model_->placement().cuda_bytes,
         .per_request_state_bytes =
-            state.rocm + state.cuda + (std::size_t{64} << 20),
+            state.rocm + state.cuda + scratch.rocm + scratch.cuda + (std::size_t{64} << 20),
         .temporary_scratch_bytes = 0,
         .retained_snapshot_capacity_bytes = std::size_t{1024} << 20,
         .retained_snapshot_ceiling_bytes = std::size_t{1024} << 20,
@@ -719,7 +726,7 @@ class NemoRunner final : public gufo::ext::HipTextModelRunner {
     gufo::hip::ComponentCacheHooks hooks;
     hooks.host_ceiling = [] { return std::size_t{6} << 30; };
     return gufo::hip::CreateHipComponentCacheResources(
-        std::make_unique<EmptyAdapter>(snapshot_bytes_, max_context_), ledger,
+        std::make_unique<EmptyAdapter>(snapshot_bytes_, max_context_, model_->PrefillChunkTokens()), ledger,
         std::move(hooks));
   }
 
@@ -869,38 +876,54 @@ class NemoRunner final : public gufo::ext::HipTextModelRunner {
     std::vector<std::uint32_t> drafts;
     if (wanted > 0)
       drafts = value.session().Draft(static_cast<std::uint32_t>(first), wanted);
-    value.SetLogits(value.session().Advance(first, true));
+    std::vector<std::uint32_t> candidates;
+    candidates.reserve(1 + drafts.size());
+    candidates.push_back(static_cast<std::uint32_t>(first));
+    for (const auto draft : drafts) {
+      if (draft >= kVocab) break;
+      candidates.push_back(draft);
+    }
+    const auto batch = value.session().ForwardBatchAllLogits(candidates, true);
+    const auto expected_logits = candidates.size() * kVocab;
+    if (batch.logits.size() != expected_logits)
+      throw std::runtime_error("nemochonk invalid draft logits");
+    const auto plan = PlanForwardVerify(
+        std::span<const std::uint32_t>(candidates), max_tokens,
+        [&](std::size_t row) -> std::uint32_t {
+          const float* ptr = batch.logits.data() + row * kVocab;
+          return static_cast<std::uint32_t>(
+              sampler.Sample(std::span<const float>(ptr, kVocab)));
+        },
+        [&](std::uint32_t token) { return tokenizer_->IsStop(token); });
     TextDecodeStep step;
     step.selections.push_back(std::move(first_selection));
-    std::size_t accepted = 0;
-    for (const auto draft : drafts) {
-      if (step.selections.size() >= max_tokens) break;
-      if (draft >= kVocab) break;
-      const auto& current = value.logits();
-      if (current.empty() || current.size() != kVocab)
-        throw std::runtime_error("nemochonk invalid draft logits");
-      const auto target =
-          static_cast<TextRunnerToken>(sampler.Sample(current));
-      if (target != static_cast<TextRunnerToken>(draft)) break;
+    for (std::size_t i = 0; i < plan.accepted_drafts; ++i) {
+      const auto draft = candidates[i + 1];
+      const float* row = batch.logits.data() + i * kVocab;
       const auto logprobs = gufo::sampling::CollectRequestedLogprobs(
-          current, draft, sampler.config());
-      if (tokenizer_->IsStop(draft)) {
-        step.stop = true;
-        step.terminal_logprobs = logprobs;
-        break;
-      }
+          std::span<const float>(row, kVocab), draft, sampler.config());
       step.selections.push_back({
           .stop = false,
           .token = draft,
           .piece = tokenizer_->Decode({draft}),
           .logprobs = logprobs});
-      ++accepted;
-      value.SetLogits(
-          value.session().Advance(draft, true));
     }
+    if (plan.stopped) {
+      const auto draft = candidates[plan.stop_index];
+      const float* row = batch.logits.data() + (plan.stop_index - 1) * kVocab;
+      step.stop = true;
+      step.terminal_logprobs = gufo::sampling::CollectRequestedLogprobs(
+          std::span<const float>(row, kVocab), draft, sampler.config());
+    }
+    const auto keep = plan.keep;
+    std::vector<float> final_logits(
+        batch.logits.begin() + (keep - 1) * kVocab,
+        batch.logits.begin() + keep * kVocab);
+    value.session().CommitPrefix(keep);
+    value.SetLogits(std::move(final_logits));
     step.draft_rounds = drafts.empty() ? 0 : 1;
     step.draft_tokens = drafts.size();
-    step.draft_accepted_tokens = accepted;
+    step.draft_accepted_tokens = plan.accepted_drafts;
     return step;
   }
 
@@ -996,6 +1019,14 @@ std::shared_ptr<gufo::ext::TextModelRunner> CreateRunner(
     const std::uint32_t requested =
         options.max_context != 0 ? options.max_context : 65536;
     model_options.context = requested;
+    if (const char* batch=std::getenv("NEMOCHONK_PREFILL_BATCH"); batch&&*batch) {
+      const char* end=batch+std::strlen(batch);
+      std::size_t value=0;
+      const auto parsed=std::from_chars(batch,end,value);
+      if(parsed.ec!=std::errc{}||parsed.ptr!=end||value==0||value>kMaxPrefillChunkTokens)
+        throw std::invalid_argument("NEMOCHONK_PREFILL_BATCH must be an integer in 1..1024");
+      model_options.prefill_chunk_tokens=value;
+    }
     if (model_options.weights.mtp &&
         options.speculative.max_draft_tokens == 0) {
       if (error != nullptr)

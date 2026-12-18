@@ -61,9 +61,22 @@ class Gpu {
     Require(bytes.size() <= b.size, "upload exceeds buffer");
     allocator_.upload(b.ptr(), 0, bytes);
   }
+  void UploadAt(const Buffer& b, std::size_t offset,
+                std::span<const std::uint8_t> bytes) const {
+    Require(offset <= b.size && bytes.size() <= b.size - offset,
+            "upload exceeds buffer");
+    allocator_.upload(b.ptr(), offset, bytes);
+  }
   void Download(const Buffer& b, std::span<std::uint8_t> bytes) const {
     Require(bytes.size() <= b.size, "download exceeds buffer");
     Check(download_(ordinal_, bytes.data(), b.ptr(), bytes.size()));
+  }
+  void DownloadAt(const Buffer& b, std::size_t offset,
+                  std::span<std::uint8_t> bytes) const {
+    Require(offset <= b.size && bytes.size() <= b.size - offset,
+            "download exceeds buffer");
+    const auto* source = reinterpret_cast<const std::uint8_t*>(b.ptr()) + offset;
+    Check(download_(ordinal_, bytes.data(), source, bytes.size()));
   }
   void Zero(const Buffer& b) const { Check(zero_(ordinal_, b.ptr(), b.size)); }
   void Sync() const { Check(sync_(ordinal_)); }
@@ -267,7 +280,10 @@ struct MtpSession::Impl {
       route_weights, expert_result, routed, ik, iq, iw, scores, sorted, ids,
       sorted_ids, attn_scores, sort_work;
   Buffer logits, lm_input, embed_remote;
-  std::vector<float> embed_host, hidden_host, logits_host;
+  Buffer b_embed, b_hnorm, b_concat, b_residual, b_x, b_k, b_v,
+      b_ik, b_quant, b_xbf16, batch_embed_remote;
+  std::size_t batch_cap{};
+  std::vector<float> embed_host, hidden_host, logits_host, batch_embed_host;
 
   explicit Impl(std::shared_ptr<MtpModel> p)
       : parent(std::move(p)), model(*parent->impl_) {
@@ -348,7 +364,7 @@ struct MtpSession::Impl {
     if (scales != nullptr && model.options.mxfp8_rounding) {
       Quant(input, quant.ptr(), t.shape[1]);
       input = quant.ptr();
-      scale_ptr = scales->ptr;
+      scale_ptr = model.options.dense_weights_prepacked ? nullptr : scales->ptr;
     }
     g.Run(Op::kGemv, {t.ptr, input, output, scale_ptr},
           {std::int64_t(t.shape[0]), std::int64_t(t.shape[1])});
@@ -362,27 +378,103 @@ struct MtpSession::Impl {
           {std::int64_t(width), 1, layer_norm ? 1 : 0},
           {eps ? eps : float(model.c.norm_eps)});
   }
-  void SparseMqa(std::size_t position) {
+  void NormBatch(void* input, void* output, const std::string& prefix,
+                 std::size_t width, std::size_t batch, bool layer_norm = false,
+                 float eps = 0.f) {
+    auto& g = model.GpuFor(model.mtp_device);
+    g.Run(Op::kNorm,
+          {input, output, model.W(prefix + ".weight", model.mtp_device),
+           layer_norm ? model.W(prefix + ".bias", model.mtp_device) : nullptr},
+          {std::int64_t(width), std::int64_t(batch), layer_norm ? 1 : 0, 1},
+          {eps ? eps : float(model.c.norm_eps)});
+  }
+  void EnsureBatch(std::size_t batch) {
+    if (batch <= batch_cap) return;
+    const auto& c = model.c;
+    auto& g = model.GpuFor(model.mtp_device);
+    auto floats = [&](std::size_t n) { return g.Alloc(n * sizeof(float)); };
+    const auto dim = c.dim;
+    const auto kvdim = c.kv_heads * c.head_dim;
+    const auto max_cols = 2 * dim;
+    b_embed = floats(batch * dim);
+    b_hnorm = floats(batch * dim);
+    b_concat = floats(batch * 2 * dim);
+    b_residual = floats(batch * dim);
+    b_x = floats(batch * dim);
+    b_k = floats(batch * kvdim);
+    b_v = floats(batch * kvdim);
+    b_ik = floats(batch * c.index_dim);
+    b_quant = floats(batch * max_cols);
+    b_xbf16 = g.Alloc(batch * max_cols * sizeof(std::uint16_t));
+    if (model.embed_device != model.mtp_device) {
+      auto& eg = model.GpuFor(model.embed_device);
+      batch_embed_remote = eg.Alloc(batch * dim * sizeof(float));
+      batch_embed_host.resize(batch * dim);
+    }
+    batch_cap = batch;
+  }
+  void GemmBatch(const std::string& matrix, void* input, void* output,
+                 std::size_t batch) {
+    auto& g = model.GpuFor(model.mtp_device);
+    const auto& t = model.resident->At(matrix + ".weight");
+    Require(t.device == model.mtp_device && t.type == Dtype::kBF16 &&
+                t.shape.size() == 2,
+            "invalid MTP matrix: " + matrix);
+    const auto rows = t.shape[0];
+    const auto cols = t.shape[1];
+    const auto* scales = model.resident->Find(matrix + ".qscale_weight");
+    if (scales != nullptr && model.options.mxfp8_rounding) {
+      Require(scales->device == model.mtp_device &&
+                  scales->type == Dtype::kF32 && cols % 32 == 0 &&
+                  scales->shape.size() == 2 && scales->shape[0] == rows &&
+                  scales->shape[1] == cols / 32,
+              "invalid MTP scale: " + matrix);
+      Require(batch * cols <= b_quant.size / sizeof(float),
+              "MTP batch quant scratch overflow");
+      Quant(input, b_quant.ptr(), batch * cols);
+      if (!model.options.dense_weights_prepacked) {
+        g.Run(Op::kGemm,
+              {t.ptr, b_quant.ptr(), output, scales->ptr},
+              {std::int64_t(rows), std::int64_t(cols), std::int64_t(batch)});
+        return;
+      }
+      input = b_quant.ptr();
+    }
+    {
+      Require(batch * cols <= b_xbf16.size / sizeof(std::uint16_t),
+              "MTP batch bf16 scratch overflow");
+      g.Run(Op::kCastBf16, {input, b_xbf16.ptr()},
+            {std::int64_t(batch * cols)});
+      g.Run(Op::kGemm, {t.ptr, b_xbf16.ptr(), output, nullptr},
+            {std::int64_t(rows), std::int64_t(cols),
+             std::int64_t(batch)});
+    }
+  }
+  void SparseMqa(std::size_t position, bool cache_only = false) {
     auto& g = model.GpuFor(model.mtp_device);
     const auto& c = model.c;
     const auto a = std::string("mtp_layers.0.attention.");
     const auto ix = a + "indexer.";
     const auto len = position + 1;
     const auto selected = std::min<std::size_t>(len, c.topk);
-    Gemv(a + "wq", x.ptr(), q.ptr());
+    if (!cache_only) Gemv(a + "wq", x.ptr(), q.ptr());
     Gemv(a + "wk", x.ptr(), k.ptr());
     Gemv(a + "wv", x.ptr(), v.ptr());
     g.Run(Op::kCacheWrite, {k.ptr(), v.ptr(), kv.ptr()},
           {std::int64_t(c.head_dim), 2, kKvRow, std::int64_t(position)});
-    Norm(x.ptr(), ik.ptr(), ix + "q_input_norm", c.dim, true, 1e-6f);
-    Gemv(ix + "wq_b", ik.ptr(), iq.ptr());
+    if (!cache_only) {
+      Norm(x.ptr(), ik.ptr(), ix + "q_input_norm", c.dim, true, 1e-6f);
+      Gemv(ix + "wq_b", ik.ptr(), iq.ptr());
+    }
     Gemv(ix + "wk", x.ptr(), ik.ptr());
-    Gemv(ix + "weights_proj", x.ptr(), iw.ptr());
+    if (!cache_only) Gemv(ix + "weights_proj", x.ptr(), iw.ptr());
     Norm(ik.ptr(), ik.ptr(), ix + "k_norm", c.index_dim, true, 1e-6f);
-    Quant(iq.ptr(), iq.ptr(), c.index_heads * c.index_dim, 128, 1e-10f);
+    if (!cache_only)
+      Quant(iq.ptr(), iq.ptr(), c.index_heads * c.index_dim, 128, 1e-10f);
     g.Run(Op::kCacheWrite, {ik.ptr(), nullptr, index.ptr()},
           {std::int64_t(c.index_dim), 1, kIndexRow, std::int64_t(position)},
           {1e-10f});
+    if (cache_only) return;
     g.Run(Op::kIndexScore,
           {iq.ptr(), iw.ptr(), index.ptr(), scores.ptr(), ids.ptr()},
           {std::int64_t(c.index_heads), std::int64_t(c.index_dim), kIndexRow,
@@ -403,6 +495,76 @@ struct MtpSession::Impl {
           {std::int64_t(c.head_dim), std::int64_t(selected), kKvRow,
            std::int64_t(c.heads)});
     Gemv(a + "wo", mix.ptr(), update.ptr());
+  }
+  void WriteCacheBatch(std::size_t first_position, std::size_t batch) {
+    auto& g = model.GpuFor(model.mtp_device);
+    const auto& c = model.c;
+    const auto a = std::string("mtp_layers.0.attention.");
+    const auto ix = a + "indexer.";
+    GemmBatch(a + "wk", b_x.ptr(), b_k.ptr(), batch);
+    GemmBatch(a + "wv", b_x.ptr(), b_v.ptr(), batch);
+    GemmBatch(ix + "wk", b_x.ptr(), b_ik.ptr(), batch);
+    NormBatch(b_ik.ptr(), b_ik.ptr(), ix + "k_norm", c.index_dim, batch,
+              true, 1e-6f);
+    g.Run(Op::kCacheWrite, {b_k.ptr(), b_v.ptr(), kv.ptr()},
+          {std::int64_t(c.head_dim), 2, kKvRow, 0, std::int64_t(batch),
+           std::int64_t(first_position)});
+    g.Run(Op::kCacheWrite, {b_ik.ptr(), nullptr, index.ptr()},
+          {std::int64_t(c.index_dim), 1, kIndexRow, 0, std::int64_t(batch),
+           std::int64_t(first_position)}, {1e-10f});
+  }
+  void PrefillBatch(std::span<const float> target_hidden_batch,
+                    std::span<const std::uint32_t> shifted_tokens,
+                    std::size_t first_position, std::size_t batch) {
+    const auto& c = model.c;
+    if (const char* error = CheckMtpPrefillBatchArgs(
+            target_hidden_batch, shifted_tokens, first_position, batch, c.dim,
+            model.options.context, model.embed_rows)) {
+      Fail(error);
+    }
+    EnsureBatch(batch);
+    auto& g = model.GpuFor(model.mtp_device);
+    const auto dim = c.dim;
+    const auto hidden_bytes = batch * dim * sizeof(float);
+    g.Upload(b_residual,
+             Bytes(target_hidden_batch.data(), hidden_bytes));
+    NormBatch(b_residual.ptr(), b_hnorm.ptr(), "mtp_norm_h", dim, batch);
+    if (model.embed_device == model.mtp_device) {
+      for (std::size_t t = 0; t < batch; ++t) {
+        g.Run(Op::kEmbed,
+              {model.shared.embedding->ptr,
+               b_embed.offset(t * dim * sizeof(float))},
+              {std::int64_t(dim), 1, std::int64_t(shifted_tokens[t])});
+      }
+    } else {
+      auto& eg = model.GpuFor(model.embed_device);
+      for (std::size_t t = 0; t < batch; ++t) {
+        eg.Run(Op::kEmbed,
+               {model.shared.embedding->ptr,
+                batch_embed_remote.offset(t * dim * sizeof(float))},
+               {std::int64_t(dim), 1, std::int64_t(shifted_tokens[t])});
+      }
+      eg.Download(batch_embed_remote,
+                  MutableBytes(batch_embed_host.data(), hidden_bytes));
+      g.Upload(b_embed,
+               Bytes(batch_embed_host.data(), hidden_bytes));
+    }
+    NormBatch(b_embed.ptr(), b_embed.ptr(), "mtp_norm_e", dim, batch);
+    g.Zero(b_concat);
+    for (std::size_t t = 0; t < batch; ++t) {
+      g.Run(Op::kAdd,
+            {b_concat.offset(t * 2 * dim * sizeof(float)),
+             b_embed.offset(t * dim * sizeof(float))},
+            {std::int64_t(dim)});
+      g.Run(Op::kAdd,
+            {b_concat.offset((t * 2 * dim + dim) * sizeof(float)),
+             b_hnorm.offset(t * dim * sizeof(float))},
+            {std::int64_t(dim)});
+    }
+    GemmBatch("mtp_linear", b_concat.ptr(), b_residual.ptr(), batch);
+    const auto b = std::string("mtp_layers.0.");
+    NormBatch(b_residual.ptr(), b_x.ptr(), b + "attention_norm", dim, batch);
+    WriteCacheBatch(first_position, batch);
   }
   MtpStepResult StepDevice(const float* hidden_ptr, std::uint32_t token,
                            std::size_t position, bool want_logits,
@@ -430,9 +592,12 @@ struct MtpSession::Impl {
           {std::int64_t(c.dim)});
     Gemv("mtp_linear", concat.ptr(), residual.ptr());
     const std::string b = "mtp_layers.0.";
-    Norm(residual.ptr(), shortcut.ptr(), b + "shortcut_moe_pre_norm", c.dim);
+    const bool cache_only = !compute_token && !want_hidden;
+    if (!cache_only)
+      Norm(residual.ptr(), shortcut.ptr(), b + "shortcut_moe_pre_norm", c.dim);
     Norm(residual.ptr(), x.ptr(), b + "attention_norm", c.dim);
-    SparseMqa(position);
+    SparseMqa(position, cache_only);
+    if (cache_only) return {};
     g.Run(Op::kAdd, {residual.ptr(), update.ptr()}, {std::int64_t(c.dim)});
     Norm(residual.ptr(), x.ptr(), b + "ffn_norm", c.dim);
     Gemv(b + "gate", shortcut.ptr(), route_logits.ptr());
@@ -584,9 +749,37 @@ std::vector<std::uint32_t> MtpSession::Draft(
   }
   return tokens;
 }
+void MtpSession::PrefillBatch(std::span<const float> target_hidden_batch,
+                              std::span<const std::uint32_t> shifted_tokens,
+                              std::size_t first_position,
+                              std::size_t batch_rows) {
+  impl_->PrefillBatch(target_hidden_batch, shifted_tokens, first_position,
+                      batch_rows);
+}
 void MtpSession::Reset() { impl_->Reset(); }
 std::size_t MtpSession::StateBytes() const {
   return impl_->kv.size + impl_->index.size;
+}
+void MtpSession::CaptureRow(std::size_t position,
+                            std::span<std::uint8_t> output) const {
+  Require(output.size() == kRowBytes, "invalid MTP row size");
+  Require(position < impl_->model.options.context,
+          "MTP row position outside context");
+  auto& g = impl_->model.GpuFor(impl_->model.mtp_device);
+  g.Sync();
+  g.DownloadAt(impl_->kv, position * kKvRow, output.first(kKvRow));
+  g.DownloadAt(impl_->index, position * kIndexRow, output.subspan(kKvRow));
+  g.Sync();
+}
+void MtpSession::RestoreRow(std::size_t position,
+                            std::span<const std::uint8_t> input) {
+  Require(input.size() == kRowBytes, "invalid MTP row size");
+  Require(position < impl_->model.options.context,
+          "MTP row position outside context");
+  auto& g = impl_->model.GpuFor(impl_->model.mtp_device);
+  g.UploadAt(impl_->kv, position * kKvRow, input.first(kKvRow));
+  g.UploadAt(impl_->index, position * kIndexRow, input.subspan(kKvRow));
+  g.Sync();
 }
 void MtpSession::CaptureSnapshot(std::span<std::uint8_t> output) const {
   const auto bytes = StateBytes();

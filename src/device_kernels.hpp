@@ -9,7 +9,9 @@ enum class Op : int {
   kEmbed, kWideRead, kWideWrite, kNorm, kGemv, kRelu2, kAdd, kConv,
   kGdp, kGatedRms, kRoute, kExpertUp, kExpertDown, kExpertReduce,
   kQuantRound, kCacheWrite, kIndexScore, kAttentionScore, kSoftmax,
-  kAttentionValue, kScale, kGemm
+  kAttentionValue, kScale, kGemm, kPrepackMxfp8, kCastBf16,
+  kGemmScalar, kGemvScalar, kConvBatch, kGdpChunk, kGatedRmsBatch,
+  kIndexScoreBatch, kTopKBatch, kAttentionBatch
 };
 struct Call {
   void* p[12]{};
@@ -31,4 +33,5 @@ using SortBytes = int (*)(int, int, std::size_t*);
 using Sort = int (*)(int, int, void*, std::size_t, const float*, float*,
                     const int*, int*);
 using Error = const char* (*)(int);
+using BackendName = const char* (*)();
 }  // namespace nemochonk::gpu

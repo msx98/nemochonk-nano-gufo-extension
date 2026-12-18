@@ -9,6 +9,29 @@
 #include <vector>
 
 namespace nemochonk {
+inline constexpr std::size_t kMaxMtpPrefillBatch = 64;
+// Validates PrefillBatch arguments without touching device state.
+inline const char* CheckMtpPrefillBatchArgs(
+    std::span<const float> target_hidden_batch,
+    std::span<const std::uint32_t> shifted_tokens,
+    std::size_t first_position, std::size_t batch_rows, std::size_t dim,
+    std::size_t context, std::uint64_t embed_rows,
+    std::size_t max_batch = kMaxMtpPrefillBatch) {
+  if (batch_rows == 0) return "MTP prefill batch size must be positive";
+  if (batch_rows > max_batch)
+    return "MTP prefill batch size exceeds kMaxPrefillBatch";
+  if (dim == 0 || batch_rows > target_hidden_batch.size() / dim)
+    return "MTP prefill hidden batch is too small";
+  if (shifted_tokens.size() < batch_rows)
+    return "MTP prefill token batch is too small";
+  if (context == 0 || first_position >= context ||
+      batch_rows > context - first_position)
+    return "MTP prefill batch position outside context";
+  for (std::size_t t = 0; t < batch_rows; ++t)
+    if (std::uint64_t(shifted_tokens[t]) >= embed_rows)
+      return "MTP prefill token outside embedding table";
+  return nullptr;
+}
 // Shared target tensors used by the MTP head. In production these point at
 // tok_embeddings.weight and output.weight from the same ResidentWeights. Tests
 // may supply small synthetic BF16 tables with dim columns.
@@ -23,6 +46,9 @@ struct MtpOptions {
   int cuda_device = 0;
   RocmPlacement rocm_placement = RocmPlacement::kPinnedUma;
   bool mxfp8_rounding = true;
+  // ForwardModel pre-rounds resident dense BF16 matrices in place; standalone
+  // callers with raw checkpoint matrices must leave this false.
+  bool dense_weights_prepacked = false;
 };
 struct MtpStepResult {
   std::uint32_t token{};
@@ -42,6 +68,16 @@ class MtpSession {
   MtpStepResult Step(std::span<const float> target_hidden, std::uint32_t next_token,
                      std::size_t position, bool return_logits = true,
                      bool return_hidden = false, bool compute_token = true);
+  // Cache-only batched prompt prefill. Row t consumes trunk hidden h_P
+  // and token t_{P+1}, writing MTP KV/index row P = first_position+t.
+  // The single MTP layer has no recurrent state besides these cache rows;
+  // attention output, FFN and final hidden/logits are unused in prompt prefill.
+  // Caller retains the final trunk hidden as the pending row for the next token.
+  // Batch size must be between 1 and kMaxPrefillBatch.
+  static constexpr std::size_t kMaxPrefillBatch = kMaxMtpPrefillBatch;
+  void PrefillBatch(std::span<const float> target_hidden_batch,
+                    std::span<const std::uint32_t> shifted_tokens,
+                    std::size_t first_position, std::size_t batch_rows);
   // Runs depth sequential draft steps starting at first_position. Step 0 uses
   // target_hidden and next_token. Each later step consumes the previous MTP
   // final hidden state and previous draft token at first_position + i.
@@ -53,7 +89,11 @@ class MtpSession {
                                    std::vector<float>* last_logits = nullptr);
   void Reset();
   // KV and indexer cache bytes owned by this session.
+  static constexpr std::size_t kRowBytes = 528 + 132;
   std::size_t StateBytes() const;
+  // Raw KV+index row backup/restore used by speculative transaction rollback.
+  void CaptureRow(std::size_t position, std::span<std::uint8_t> output) const;
+  void RestoreRow(std::size_t position, std::span<const std::uint8_t> input);
   void CaptureSnapshot(std::span<std::uint8_t> output) const;
   void RestoreSnapshot(std::span<const std::uint8_t> input);
   // The caller overwrites stale rows by issuing the next Step at the correct
