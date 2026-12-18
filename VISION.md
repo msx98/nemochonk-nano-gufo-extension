@@ -95,7 +95,10 @@ end-to-end image timings.
   `VisionTower`'s own lazy load, otherwise vision weights are allocated twice.
   Reserve ~3.12 GiB device memory for the lazy allocation (ROCm UMA default,
   or pass `VisionOptions{device=kCuda, ordinal=cuda_device}`); workspace at
-  max 1540x1540 is ~1.22 GiB and is released by `Unload()`.
+  max 1540x1540 is ~1.16 GiB. The runner retains the tower only while at least
+  5 GiB of host memory is available following encode. Otherwise it calls
+  `Unload()` after extracting embeddings, allowing the next request to pass
+  host/cache admission; a later uncached image lazily reloads the tower.
 - Chat/prompt processing: for each image call `PlanImage(orig_w, orig_h)` and
   insert `PlaceholderTokens(grid)` into the prompt at the image position. This
   matches `image_token_id=10`, `image_break_token_id=12`,

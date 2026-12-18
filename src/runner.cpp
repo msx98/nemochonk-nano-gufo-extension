@@ -7,6 +7,7 @@
 #include <gufo/ext/cache.hpp>
 #include <gufo/ext/component_cache_resources.hpp>
 #include <gufo/ext/host.hpp>
+#include <gufo/ext/host_budget.hpp>
 #include <gufo/ext/image.hpp>
 #include <gufo/ext/sampling.hpp>
 #include <gufo/ext/sha256.hpp>
@@ -966,7 +967,9 @@ class NemoRunner final : public gufo::ext::HipTextModelRunner {
   }
 
  private:
-  VisionTower& EnsureVision() const {
+  VisionResult EncodeVision(const PreparedImage& image) const {
+    // Hold the lock through the entire encode and optional unload: multiple
+    // sessions may share the tower. Image embeddings live independently.
     std::lock_guard lock(vision_mutex_);
     if (!vision_) {
       VisionOptions options;
@@ -980,18 +983,32 @@ class NemoRunner final : public gufo::ext::HipTextModelRunner {
           "vision", "event=lazy_create checkpoint=" + checkpoint_.string() +
                         " kernel_directory=" + kernel_directory_.string());
     }
-    return *vision_;
+    auto result = vision_->Encode(image);
+    // The scheduler's cache/session admission needs room for the next request.
+    // On UMA, keeping 3.1 GiB of tower weights plus the max-image workspace
+    // resident can leave it below the host reserve even though encode succeeds.
+    constexpr auto kVisionRetainHeadroom =
+        gufo::ext::kHostSnapshotHeadroomBytes + (std::uint64_t{1} << 30);
+    const auto before = gufo::ext::HostAvailableBytes();
+    if (before < kVisionRetainHeadroom) {
+      vision_->Unload();
+      gufo::server::Logger::Info(
+          "vision", "event=release_under_pressure host_available_before=" +
+                        std::to_string(before) + " host_available_after=" +
+                        std::to_string(gufo::ext::HostAvailableBytes()));
+    }
+    return result;
   }
   const std::vector<float>& EncodedImage(const NemoPromptImage& image) const {
     std::lock_guard lock(image.mutex);
     if (!image.encoded) {
-      const auto result = EnsureVision().Encode(image.prepared);
+      auto result = EncodeVision(image.prepared);
       const auto expected = image.image_tokens * model_->config().dim;
       if (result.embeddings.size() != expected ||
           result.grid.token_rows != image.grid.token_rows ||
           result.grid.token_cols != image.grid.token_cols)
         throw std::logic_error("vision embedding size or grid mismatch");
-      image.embeddings = result.embeddings;
+      image.embeddings = std::move(result.embeddings);
       image.encoded = true;
       gufo::server::Logger::Info(
           "vision", "event=lazy_encode grid=" +
