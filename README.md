@@ -1,8 +1,15 @@
-# NemoChonk Nano Gufo extension (in development)
+# NemoChonk Nano Gufo extension
 
-Gufo source extension for the original Mistral NemoChonk Nano-95B-A7B
-preview checkpoint at `/home/slow/files/NemoChonk`. No GGUF conversion or
-checkpoint modification. The reference implementation is
+Gufo source extension for the original Mistral NemoChonk Nano-95B-A7B.
+Works on my weird setup and custom Gufo build, but could serve as a good starting point for normal Strix Halos.
+
+Built for Strix Halo 385 64GB + NVIDIA 4070 Ti Super 16 GB in layer parallelism mode, yielding ~400 pp and ~18 tg with MTP (I don't remember base decode but it was slower). Vision, tool calls, chat template all supposedly work. Fully resident, tested with 131k ctx in fp16.
+
+In order to adapt this to a normal Gufo, you will probably need to remove stuff related to NVIDIA placement, and maybe tune kernels because mine has 32 CUs and the Halo 385 has 40. Kernels on my setup probably aren't tuned either, and I aim to spank my agent repeatedly until it reaches about 1200 pp and 50-60 tg or until I give up. I have spent $10 of tokens on this piece of crap.
+
+# AI slop below
+
+The reference implementation is
 https://github.com/mistral/Mistral5-NemoChonk-Preview (see the
 `vllm/models/mistral/mistral_large5/nvidia` sources and
 `vllm/models/mistral/common/layer_pattern.py`). This extension is original
