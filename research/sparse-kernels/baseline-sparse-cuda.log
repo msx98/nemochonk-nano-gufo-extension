@@ -1,0 +1,36 @@
+CONFIG backend=cuda B=1024 topk=2048 score_stride=131072 index_heads=4 index_dim=128 heads=16 head_dim=256 kv_stride=528
+SETUP backend=cuda caches index=1216644 kv=4866576 bytes
+SETUP backend=cuda buffers scores=536870912 bytes
+POSITION backend=cuda base=0 B=1024
+BENCH backend=cuda kernel=index_score_batch ms=0.3445
+BENCH backend=cuda kernel=topk_batch ms=SKIP(pos+B<=topk)
+BENCH backend=cuda kernel=attention_batch ms=7.6974
+BENCH backend=cuda kernel=decode_index_score ms=0.0036
+BENCH backend=cuda kernel=decode_attention_score ms=0.0020
+BENCH backend=cuda kernel=decode_softmax ms=0.0023
+BENCH backend=cuda kernel=decode_attention_value ms=0.0020
+POSITION backend=cuda base=1024 B=1024
+BENCH backend=cuda kernel=index_score_batch ms=0.8931
+BENCH backend=cuda kernel=topk_batch ms=SKIP(pos+B<=topk)
+BENCH backend=cuda kernel=attention_batch ms=22.9341
+BENCH backend=cuda kernel=decode_index_score ms=0.0080
+BENCH backend=cuda kernel=decode_attention_score ms=0.0282
+BENCH backend=cuda kernel=decode_softmax ms=0.0031
+BENCH backend=cuda kernel=decode_attention_value ms=0.5867
+POSITION backend=cuda base=4096 B=1024
+BENCH backend=cuda kernel=index_score_batch ms=2.4676
+BENCH backend=cuda kernel=topk_batch ms=0.8786
+BENCH backend=cuda kernel=attention_batch ms=31.5013
+BENCH backend=cuda kernel=decode_index_score ms=0.4069
+BENCH backend=cuda kernel=decode_attention_score ms=0.0553
+BENCH backend=cuda kernel=decode_softmax ms=0.0031
+BENCH backend=cuda kernel=decode_attention_value ms=1.1710
+POSITION backend=cuda base=8192 B=1024
+BENCH backend=cuda kernel=index_score_batch ms=4.9861
+BENCH backend=cuda kernel=topk_batch ms=3.3062
+BENCH backend=cuda kernel=attention_batch ms=36.8876
+BENCH backend=cuda kernel=decode_index_score ms=0.4086
+BENCH backend=cuda kernel=decode_attention_score ms=0.0549
+BENCH backend=cuda kernel=decode_softmax ms=0.0032
+BENCH backend=cuda kernel=decode_attention_value ms=1.1931
+DONE backend=cuda

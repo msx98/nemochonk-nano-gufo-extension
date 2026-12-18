@@ -13,6 +13,8 @@ namespace radix = hipcub;
 #define DENSE_BACKEND_NAME "rocm:rocblas:bf16"
 #else
 #include <cuda_runtime.h>
+#include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include <cub/cub.cuh>
 #include <cublas_v2.h>
 namespace radix = cub;
@@ -51,15 +53,22 @@ __device__ uint16_t bf16_bits(float x) {
   return uint16_t(u >> 16);
 }
 __device__ __forceinline__ float e4m3(uint8_t x) {
-  const std::uint32_t sign = std::uint32_t(x & 128u) << 24;
-  const std::uint32_t e = (x >> 3) & 15u, m = x & 7u;
-  if (e == 0) {
-    if (m == 0) return __uint_as_float(sign);
-    const float v = float(m) * 0.001953125f;
-    return sign ? -v : v;
-  }
-  if (e == 15 && m == 7) return __uint_as_float(sign | 0x7fc00000u);
-  return __uint_as_float(sign | ((e + 120u) << 23) | (m << 20));
+  const std::uint32_t u = x;
+  const std::uint32_t sign = (u & 128u) << 24;
+  const std::uint32_t mag = u & 127u;
+  const float normal = __uint_as_float(sign | ((mag + 960u) << 20));
+  const float sub = __uint_as_float(sign | __float_as_uint(float(mag) * 0.001953125f));
+  const float finite = mag < 8u ? sub : normal;
+  return mag == 127u ? __uint_as_float(sign | 0x7fc00000u) : finite;
+}
+__device__ __forceinline__ float2 e4m3x2(uint16_t x) {
+#if defined(__HIPCC__)
+  return make_float2(e4m3(uint8_t(x)), e4m3(uint8_t(x >> 8)));
+#else
+  const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2(x, __NV_E4M3);
+  const __half2 hh = *reinterpret_cast<const __half2*>(&h);
+  return __half22float2(hh);
+#endif
 }
 __device__ uint8_t pack_e4m3(float v) {
   const unsigned sign = signbit(v) ? 128 : 0;
@@ -765,6 +774,147 @@ __device__ float warp_sum(float v) {
 #endif
   return v;
 }
+__device__ __forceinline__ float shfl_down16(float v,int off) {
+#if defined(__HIPCC__)
+  return __shfl_down(v,off,16);
+#else
+  return __shfl_down_sync(0xffffffffu,v,off,16);
+#endif
+}
+__device__ __forceinline__ int shfl_down32i(int v,int off) {
+#if defined(__HIPCC__)
+  return __shfl_down(v,off,32);
+#else
+  return __shfl_down_sync(0xffffffffu,v,off,32);
+#endif
+}
+__device__ __forceinline__ float shfl_xor8(float v,int mask) {
+#if defined(__HIPCC__)
+  return __shfl_xor(v,mask,8);
+#else
+  return __shfl_xor_sync(0x0000ffffu,v,mask,8);
+#endif
+}
+__device__ __forceinline__ int shfl_src32i(int v,int src) {
+#if defined(__HIPCC__)
+  return __shfl(v,src,32);
+#else
+  return __shfl_sync(0xffffffffu,v,src,32);
+#endif
+}
+__device__ __forceinline__ float shfl_src32f(float v,int src) {
+#if defined(__HIPCC__)
+  return __shfl(v,src,32);
+#else
+  return __shfl_sync(0xffffffffu,v,src,32);
+#endif
+}
+__device__ __forceinline__ uint32_t warp_ballot32(bool pred) {
+#if defined(__HIPCC__)
+  return uint32_t(__ballot(pred?1:0));
+#else
+  return __ballot_sync(0xffffffffu,pred?1:0);
+#endif
+}
+__device__ __forceinline__ void index_dot_row128(
+    const float (&q)[4][8], const float (&w)[4], const std::uint8_t* key,
+    float norm, int lane_in_group, float* out) {
+  const int dbase=lane_in_group*8;
+  const uint32_t lo=*reinterpret_cast<const uint32_t*>(key+dbase);
+  const uint32_t hi=*reinterpret_cast<const uint32_t*>(key+dbase+4);
+  const float scale=*reinterpret_cast<const float*>(key+128);
+  const float2 p0=e4m3x2(uint16_t(lo));
+  const float2 p1=e4m3x2(uint16_t(lo>>16));
+  const float2 p2=e4m3x2(uint16_t(hi));
+  const float2 p3=e4m3x2(uint16_t(hi>>16));
+  float kv[8];
+  kv[0]=p0.x*scale;kv[1]=p0.y*scale;
+  kv[2]=p1.x*scale;kv[3]=p1.y*scale;
+  kv[4]=p2.x*scale;kv[5]=p2.y*scale;
+  kv[6]=p3.x*scale;kv[7]=p3.y*scale;
+  float d[4];
+  #pragma unroll
+  for(int h=0;h<4;++h) {
+    float s=0.f;
+    #pragma unroll
+    for(int i=0;i<8;++i) s=fmaf(q[h][i],kv[i],s);
+    d[h]=s;
+  }
+  #pragma unroll
+  for(int off=8;off>0;off>>=1) {
+    #pragma unroll
+    for(int h=0;h<4;++h) d[h]+=shfl_down16(d[h],off);
+  }
+  if(lane_in_group==0) {
+    float total=0.f;
+    #pragma unroll
+    for(int h=0;h<4;++h) total+=w[h]*fmaxf(d[h],0.f);
+    *out=total*norm;
+  }
+}
+__global__ void index_score128(Call a) {
+  const int stride=a.n[2],len=int(a.n[3]);
+  const int lane=threadIdx.x&31,warp=threadIdx.x/32;
+  const int warps=blockDim.x/32;
+  const int group=lane>>4,lane_in_group=lane&15;
+  const auto* iq=P<float>(a,0);
+  const auto* iw=P<float>(a,1);
+  const auto* cache=P<uint8_t>(a,2);
+  auto* scores=P<float>(a,3);
+  auto* ids=P<int>(a,4);
+  float q[4][8];
+  const int dbase=lane_in_group*8;
+  #pragma unroll
+  for(int h=0;h<4;++h)
+    #pragma unroll
+    for(int i=0;i<8;++i) q[h][i]=iq[h*128+dbase+i];
+  float w[4];
+  #pragma unroll
+  for(int h=0;h<4;++h) w[h]=iw[h];
+  const float norm=rsqrtf(128.f*4.f);
+  const int warp_global=blockIdx.x*warps+warp;
+  const int pair_stride=gridDim.x*warps;
+  for(int base_row=warp_global*2;base_row<len;base_row+=pair_stride*2) {
+    const int row=base_row+group;
+    const int safe_row=row<len?row:len-1;
+    const auto* key=cache+size_t(safe_row)*stride;
+    float result=0.f;
+    index_dot_row128(q,w,key,norm,lane_in_group,&result);
+    if(lane_in_group==0&&row<len) {
+      scores[row]=result;
+      ids[row]=row;
+    }
+  }
+}
+__global__ void index_score_batch128(Call a) {
+  const int stride=a.n[2],score_stride=a.n[3],base_pos=a.n[5];
+  const int b=blockIdx.x,warp=threadIdx.x/32,lane=threadIdx.x&31;
+  const int warps=blockDim.x/32;
+  const int group=lane>>4,lane_in_group=lane&15;
+  const int len=base_pos+b+1;
+  const auto* iq=P<float>(a,0)+size_t(b)*4*128;
+  const auto* iw=P<float>(a,1)+size_t(b)*4;
+  const auto* cache=P<uint8_t>(a,2);
+  auto* scores=P<float>(a,3)+size_t(b)*score_stride;
+  float q[4][8];
+  const int dbase=lane_in_group*8;
+  #pragma unroll
+  for(int h=0;h<4;++h)
+    #pragma unroll
+    for(int i=0;i<8;++i) q[h][i]=iq[h*128+dbase+i];
+  float w[4];
+  #pragma unroll
+  for(int h=0;h<4;++h) w[h]=iw[h];
+  const float norm=rsqrtf(128.f*4.f);
+  for(int base_row=warp*2;base_row<len;base_row+=warps*2) {
+    const int row=base_row+group;
+    const int safe_row=row<len?row:len-1;
+    const auto* key=cache+size_t(safe_row)*stride;
+    float result=0.f;
+    index_dot_row128(q,w,key,norm,lane_in_group,&result);
+    if(lane_in_group==0&&row<len) scores[row]=result;
+  }
+}
 __global__ void index_score_batch(Call a) {
   const int heads=a.n[0],width=a.n[1],stride=a.n[2],score_stride=a.n[3];
   const int base_pos=a.n[5],warp=threadIdx.x/32,lane=threadIdx.x&31;
@@ -864,57 +1014,111 @@ __global__ void topk_batch(Call a) {
   auto* out=P<int>(a,1)+size_t(b)*topk;
   __shared__ uint32_t keys[2048];
   __shared__ int ids[2048];
-  __shared__ int hist[256];
-  __shared__ int chosen;
-  __shared__ int keep;
-  __shared__ int filled;
+  __shared__ int hist[2048];
+  __shared__ int warp_tot[8];
+  __shared__ int chosen_s;
+  __shared__ int keep_s;
+  __shared__ int filled_s;
   const int t=threadIdx.x,threads=blockDim.x;
+  const int lane=t&31,warp=t>>5;
   uint32_t prefix=0,mask=0;
   int remaining=topk;
-  for(int pass=0;pass<4;++pass) {
-    const int shift=24-pass*8;
-    for(int i=t;i<256;i+=threads)hist[i]=0;
+  for(int pass=0;pass<3;++pass) {
+    const int shift=pass==0?21:(pass==1?10:0);
+    const uint32_t binmask=pass==2?1023u:2047u;
+    for(int i=t;i<2048;i+=threads) hist[i]=0;
     __syncthreads();
     for(int i=t;i<len;i+=threads) {
       const uint32_t key=order_key(scores[i]);
-      if((key&mask)==prefix)atomicAdd(&hist[(key>>shift)&255u],1);
+      if((key&mask)==prefix) atomicAdd(&hist[(key>>shift)&binmask],1);
     }
+    __syncthreads();
+    int seg=0;
+    #pragma unroll
+    for(int k=0;k<8;++k) seg+=hist[t*8+k];
+    int incl=seg;
+    #pragma unroll
+    for(int off=1;off<32;off<<=1) {
+      const int other=shfl_down32i(incl,off);
+      if(lane+off<32) incl+=other;
+    }
+    if(lane==0) warp_tot[warp]=incl;
+    __syncthreads();
+    int base=0;
+    for(int w=warp+1;w<8;++w) base+=warp_tot[w];
+    base+=incl-seg;
+    if(base<remaining&&base+seg>=remaining) {
+      int acc=0;
+      for(int k=7;k>=0;--k) {
+        const int j=t*8+k;
+        const int hv=hist[j];
+        acc+=hv;
+        if(base+acc>=remaining) {
+          chosen_s=j;
+          keep_s=remaining-(base+acc-hv);
+          break;
+        }
+      }
+    }
+    __syncthreads();
+    const int chosen=chosen_s;
+    prefix|=uint32_t(chosen)<<shift;
+    mask|=(pass==2?0x3ffu:0x7ffu)<<shift;
+    remaining=keep_s;
+    __syncthreads();
+  }
+  if(t==0) filled_s=0;
+  __syncthreads();
+  for(int base_i=0;base_i<len;base_i+=threads) {
+    const int i=base_i+t;
+    bool match=false;
+    uint32_t key=0;
+    if(i<len) {
+      key=order_key(scores[i]);
+      match=key>prefix;
+    }
+    const uint32_t bm=warp_ballot32(match);
+    if(bm) {
+      int basepos=0;
+      if(lane==0) basepos=atomicAdd(&filled_s,__popc(bm));
+      basepos=shfl_src32i(basepos,0);
+      if(match) {
+        const uint32_t lower=(lane==0?0u:((1u<<lane)-1u));
+        const int pos=basepos+__popc(bm&lower);
+        if(pos<topk) {keys[pos]=key;ids[pos]=i;}
+      }
+    }
+  }
+  __syncthreads();
+  const int needed=remaining;
+  const int strict_greater=topk-needed;
+  if(needed==1) {
+    int best=0x7fffffff;
+    for(int i=t;i<len;i+=threads) {
+      if(order_key(scores[i])==prefix&&i<best) best=i;
+    }
+    #pragma unroll
+    for(int off=16;off>0;off>>=1) {
+      const int other=shfl_down32i(best,off);
+      if(lane+off<32) best=min(best,other);
+    }
+    if(lane==0) warp_tot[warp]=best;
     __syncthreads();
     if(t==0) {
-      int acc=0;
-      int bin=0;
-      for(int j=255;j>=0;--j) {
-        if(acc+hist[j]>=remaining) {bin=j;break;}
-        acc+=hist[j];
-      }
-      chosen=bin;
-      keep=remaining-acc;
+      int m=warp_tot[0];
+      for(int w=1;w<8;++w) m=min(m,warp_tot[w]);
+      if(strict_greater<topk) {keys[strict_greater]=prefix;ids[strict_greater]=m;}
     }
     __syncthreads();
-    prefix|=uint32_t(chosen)<<shift;
-    mask|=0xffu<<shift;
-    remaining=keep;
-  }
-  if(t==0)filled=0;
-  __syncthreads();
-  for(int i=t;i<len;i+=threads) {
-    const uint32_t key=order_key(scores[i]);
-    if(key>prefix) {
-      const int pos=atomicAdd(&filled,1);
-      if(pos<topk) {keys[pos]=key;ids[pos]=i;}
+  } else {
+    if(t==0) {
+      int pos=strict_greater;
+      for(int i=0;i<len&&pos<topk;++i) {
+        if(order_key(scores[i])==prefix) {keys[pos]=prefix;ids[pos]=i;++pos;}
+      }
     }
+    __syncthreads();
   }
-  __syncthreads();
-  // Reserve every strictly higher score before admitting ties. Otherwise
-  // an arbitrary atomic arrival order may discard higher-scoring rows.
-  // Fill ties by ascending position for deterministic causal selection.
-  if(t==0) {
-    int pos=filled;
-    for(int i=0;i<len&&pos<topk;++i) {
-      if(order_key(scores[i])==prefix) {keys[pos]=prefix;ids[pos]=i;++pos;}
-    }
-  }
-  __syncthreads();
   for(int k=2;k<=topk;k<<=1) {
     for(int j=k>>1;j>0;j>>=1) {
       for(int idx=t;idx<topk;idx+=threads) {
@@ -1023,6 +1227,198 @@ __global__ void attention_batch(Call a) {
       mix[size_t(h)*width+lane*8+i]=v;
     }
   }
+}
+__global__ void attention_batch_mqa16(Call a) {
+  constexpr int R=8;
+  const int stride=a.n[1];
+  const int base_pos=a.n[4],topk=a.n[5];
+  const int b=blockIdx.x;
+  const int tid=threadIdx.x,warp=tid>>5,lane=tid&31;
+  const int len=base_pos+b+1,selected=len<topk?len:topk;
+  const auto* cache=P<uint8_t>(a,1);
+  const int* selected_ids=P<int>(a,2)+size_t(b)*topk;
+  auto* mix=P<float>(a,3)+size_t(b)*16*256;
+  __shared__ float kv[R][512];
+  __shared__ float sc[8][2][R];
+  __shared__ float wt[8][2][R];
+  __shared__ float alpha_s[8][2];
+  const auto* qbase=P<float>(a,0)+size_t(b)*16*256;
+  const int h0=warp*2,h1=h0+1;
+  float q0[8],q1[8];
+  #pragma unroll
+  for(int i=0;i<8;++i) {
+    const int d=lane+32*i;
+    q0[i]=qbase[h0*256+d];
+    q1[i]=qbase[h1*256+d];
+  }
+  float m0=-INFINITY,m1=-INFINITY,l0=0.f,l1=0.f;
+  float acc0[8]={0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f};
+  float acc1[8]={0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f};
+  const bool identity=len<=topk;
+  const float norm=rsqrtf(256.f);
+  for(int j0=0;j0<selected;j0+=R) {
+    const int rows=min(R,selected-j0);
+    if(warp<rows) {
+      const int index=identity?j0+warp:selected_ids[j0+warp];
+      const auto* row=cache+size_t(index)*stride;
+      const float ks[2]={*reinterpret_cast<const float*>(row+512),
+                         *reinterpret_cast<const float*>(row+516)};
+      const float vs[2]={*reinterpret_cast<const float*>(row+520),
+                         *reinterpret_cast<const float*>(row+524)};
+      #pragma unroll
+      for(int i=0;i<4;++i) {
+        const int d=lane*2+64*i;
+        const int half=d>>7;
+        const float2 kp=e4m3x2(*reinterpret_cast<const uint16_t*>(row+d));
+        const float2 vp=e4m3x2(*reinterpret_cast<const uint16_t*>(row+256+d));
+        kv[warp][d]=kp.x*ks[half];
+        kv[warp][d+1]=kp.y*ks[half];
+        kv[warp][256+d]=vp.x*vs[half];
+        kv[warp][256+d+1]=vp.y*vs[half];
+      }
+    }
+    __syncthreads();
+    for(int r=0;r<rows;++r) {
+      float d0=0.f,d1=0.f;
+      #pragma unroll
+      for(int i=0;i<8;++i) {
+        const int d=lane+32*i;
+        const float k=kv[r][d];
+        d0=fmaf(q0[i],k,d0);
+        d1=fmaf(q1[i],k,d1);
+      }
+      d0=warp_sum(d0);
+      d1=warp_sum(d1);
+      if(lane==0) {
+        sc[warp][0][r]=d0*norm;
+        sc[warp][1][r]=d1*norm;
+      }
+    }
+    __syncwarp();
+    const int grp=lane>>3;
+    const int row_lane=lane&7;
+    if(grp<2) {
+      float score=(row_lane<rows)?sc[warp][grp][row_lane]:-INFINITY;
+      float tmax=score;
+      #pragma unroll
+      for(int off=4;off>0;off>>=1) tmax=fmaxf(tmax,shfl_xor8(tmax,off));
+      const float mold=grp==0?m0:m1;
+      const float lold=grp==0?l0:l1;
+      const float mnew=fmaxf(mold,tmax);
+      const float alpha=expf(mold-mnew);
+      float w=(row_lane<rows)?expf(score-mnew):0.f;
+      wt[warp][grp][row_lane]=w;
+      float lsum=w;
+      #pragma unroll
+      for(int off=4;off>0;off>>=1) lsum+=shfl_xor8(lsum,off);
+      if(grp==0) {m0=mnew;l0=lold*alpha+lsum;}
+      else {m1=mnew;l1=lold*alpha+lsum;}
+      if(row_lane==0) alpha_s[warp][grp]=alpha;
+    }
+    __syncwarp();
+    const float a0=alpha_s[warp][0],a1=alpha_s[warp][1];
+    #pragma unroll
+    for(int i=0;i<8;++i) {
+      acc0[i]*=a0;
+      acc1[i]*=a1;
+    }
+    for(int r=0;r<rows;++r) {
+      const float w0=wt[warp][0][r],w1=wt[warp][1][r];
+      #pragma unroll
+      for(int i=0;i<8;++i) {
+        const int d=lane+32*i;
+        const float v=kv[r][256+d];
+        acc0[i]=fmaf(w0,v,acc0[i]);
+        acc1[i]=fmaf(w1,v,acc1[i]);
+      }
+    }
+    __syncthreads();
+  }
+  const float inv0=1.f/shfl_src32f(l0,0),inv1=1.f/shfl_src32f(l1,8);
+  #pragma unroll
+  for(int i=0;i<8;++i) {
+    const int d=lane+32*i;
+    mix[size_t(h0)*256+d]=acc0[i]*inv0;
+    mix[size_t(h1)*256+d]=acc1[i]*inv1;
+  }
+}
+__global__ void attention_score_mqa16(Call a) {
+  const int selected=a.n[1],stride=a.n[2];
+  const int tid=threadIdx.x,warp=tid>>5,lane=tid&31;
+  const auto* cache=P<uint8_t>(a,1);
+  const auto* selected_ids=P<int>(a,2);
+  auto* out=P<float>(a,3);
+  const auto* q=P<float>(a,0);
+  const int h0=warp*2,h1=h0+1;
+  float q0[8],q1[8];
+  #pragma unroll
+  for(int i=0;i<8;++i) {
+    const int d=lane+32*i;
+    q0[i]=q[h0*256+d];
+    q1[i]=q[h1*256+d];
+  }
+  __shared__ float sk[256];
+  const float norm=rsqrtf(256.f);
+  for(int j=blockIdx.x;j<selected;j+=gridDim.x) {
+    const int index=selected_ids[j];
+    const auto* row=cache+size_t(index)*stride;
+    if(tid<128) {
+      const int d=tid*2;
+      const float scale=*reinterpret_cast<const float*>(row+512+(d>>7)*4);
+      const float2 v=e4m3x2(*reinterpret_cast<const uint16_t*>(row+d));
+      sk[d]=v.x*scale;
+      sk[d+1]=v.y*scale;
+    }
+    __syncthreads();
+    float d0=0.f,d1=0.f;
+    #pragma unroll
+    for(int i=0;i<8;++i) {
+      const int dim=lane+32*i;
+      const float k=sk[dim];
+      d0=fmaf(q0[i],k,d0);
+      d1=fmaf(q1[i],k,d1);
+    }
+    d0=warp_sum(d0);
+    d1=warp_sum(d1);
+    if(lane==0) {
+      out[size_t(h0)*selected+j]=d0*norm;
+      out[size_t(h1)*selected+j]=d1*norm;
+    }
+    __syncthreads();
+  }
+}
+__global__ void attention_value_mqa16(Call a) {
+  constexpr int R=32;
+  const int width=256,selected=a.n[1],stride=a.n[2];
+  const int tid=threadIdx.x;
+  const int head=tid>>4,dim=tid&15;
+  const int d0=blockIdx.x*16,d=d0+dim;
+  const auto* w=P<float>(a,0);
+  const auto* cache=P<uint8_t>(a,1);
+  const auto* selected_ids=P<int>(a,2);
+  auto* out=P<float>(a,3);
+  __shared__ float sv[R][16];
+  float acc=0.f;
+  const int load_row=tid>>3;
+  const int load_col=tid&7;
+  const int load_dim=d0+load_col*2;
+  const int load_scale_idx=2+(load_dim>>7);
+  for(int j0=0;j0<selected;j0+=R) {
+    const int rows=min(R,selected-j0);
+    if(load_row<rows) {
+      const int idx=selected_ids[j0+load_row];
+      const auto* row=cache+size_t(idx)*stride;
+      const float scale=*reinterpret_cast<const float*>(row+512+load_scale_idx*4);
+      const float2 v=e4m3x2(*reinterpret_cast<const uint16_t*>(row+256+load_dim));
+      sv[load_row][load_col*2]=v.x*scale;
+      sv[load_row][load_col*2+1]=v.y*scale;
+    }
+    __syncthreads();
+    const float* wh=w+size_t(head)*selected+j0;
+    for(int r=0;r<rows;++r) acc=fmaf(wh[r],sv[r][dim],acc);
+    __syncthreads();
+  }
+  out[size_t(head)*width+d]=acc;
 }
 int blocks(int64_t n) {return int((n+T-1)/T);}
 thread_local char g_dense_error[256] = "";
@@ -1315,19 +1711,40 @@ extern "C" int nc_launch(int ordinal,int opcode,const Call* p) {
     case Op::kQuantRound: quant_round<<<a.n[0]/a.n[1],a.n[1]>>>(a);break;
     case Op::kCacheWrite:
       cache_write<<<dim3(a.n[0]*a.n[1]/T,a.n[4]>0?a.n[4]:1),T>>>(a);break;
-    case Op::kIndexScore: index_score<<<a.n[3],T>>>(a);break;
+    case Op::kIndexScore:
+      if(a.n[0]==4&&a.n[1]==128) {
+        const int len=int(a.n[3]);
+        const int gx=std::max(1,std::min((len+15)/16,512));
+        index_score128<<<gx,256>>>(a);
+      } else index_score<<<a.n[3],T>>>(a);
+      break;
     case Op::kIndexScoreBatch: {
-      const int max_len=int(a.n[5]+a.n[4]);
-      const int warps=T/32;
-      const int gx=std::min((max_len+warps-1)/warps,256);
-      index_score_batch<<<dim3(gx>0?gx:1,a.n[4]),T>>>(a);break;
+      if(a.n[0]==4&&a.n[1]==128) {
+        index_score_batch128<<<std::max(1,int(a.n[4])),256>>>(a);
+      } else {
+        const int max_len=int(a.n[5]+a.n[4]);
+        const int warps=T/32;
+        const int gx=std::min((max_len+warps-1)/warps,256);
+        index_score_batch<<<dim3(gx>0?gx:1,a.n[4]),T>>>(a);
+      }
+      break;
     }
     case Op::kTopKBatch: topk_batch<<<int(a.n[2]),256>>>(a);break;
     case Op::kAttentionBatch:
-      attention_batch<<<dim3(a.n[2],a.n[3]),T>>>(a);break;
-    case Op::kAttentionScore: attention_score<<<dim3(a.n[1],a.n[3]),T>>>(a);break;
+      if(a.n[0]==256&&a.n[2]==16) attention_batch_mqa16<<<std::max(1,int(a.n[3])),256>>>(a);
+      else attention_batch<<<dim3(a.n[2],a.n[3]),T>>>(a);
+      break;
+    case Op::kAttentionScore:
+      if(a.n[0]==256&&a.n[3]==16) {
+        const int gx=std::max(1,std::min(int(a.n[1]),512));
+        attention_score_mqa16<<<gx,256>>>(a);
+      } else attention_score<<<dim3(a.n[1],a.n[3]),T>>>(a);
+      break;
     case Op::kSoftmax: softmax<<<a.n[1],T>>>(a);break;
-    case Op::kAttentionValue: attention_value<<<a.n[3],T>>>(a);break;
+    case Op::kAttentionValue:
+      if(a.n[0]==256&&a.n[3]==16) attention_value_mqa16<<<16,256>>>(a);
+      else attention_value<<<a.n[3],T>>>(a);
+      break;
     case Op::kScale: scale<<<blocks(a.n[0]),T>>>(a);break;
     default:return -1;
   }

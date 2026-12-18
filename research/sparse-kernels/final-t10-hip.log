@@ -1,0 +1,20 @@
+PASS conv_batch B=1 max_abs_diff=0
+PASS conv_batch B=2 max_abs_diff=0
+PASS conv_batch B=5 max_abs_diff=0
+PASS gdp_chunk mix B=1 max_abs_diff=0
+PASS gdp_chunk state B=1 max_abs_diff=0
+PASS gdp_chunk mix B=3 max_abs_diff=0
+PASS gdp_chunk state B=3 max_abs_diff=0
+PASS gated_rms_batch max_abs_diff=0
+PASS cache_write KV batch exact
+PASS cache_write index batch exact
+PASS index_score_batch token=0 max_abs_diff=0
+PASS index_score_batch token=1 max_abs_diff=0
+PASS index_score_batch token=2 max_abs_diff=0
+PASS index_score_batch token=3 max_abs_diff=0
+PASS topk_batch token=0 len=2050 threshold=-3.98632 greater=2047 equal=1
+PASS topk_batch token=1 len=2051 threshold=-12.5 greater=2039 equal=12
+PASS topk_batch token=2 len=2052 threshold=0.5 greater=0 equal=2052
+PASS attention_batch base=100 B=3 identity max_abs_diff=6.10352e-05
+PASS attention_batch base=2048 B=2 topk max_abs_diff=0.00012207
+ALL T10 KERNEL TESTS PASS

@@ -1,0 +1,36 @@
+CONFIG backend=hip B=1024 topk=2048 score_stride=131072 index_heads=4 index_dim=128 heads=16 head_dim=256 kv_stride=528
+SETUP backend=hip caches index=1216644 kv=4866576 bytes
+SETUP backend=hip buffers scores=536870912 bytes
+POSITION backend=hip base=0 B=1024
+BENCH backend=hip kernel=index_score_batch ms=1.0406
+BENCH backend=hip kernel=topk_batch ms=SKIP(pos+B<=topk)
+BENCH backend=hip kernel=attention_batch ms=22.3280
+BENCH backend=hip kernel=decode_index_score ms=0.0058
+BENCH backend=hip kernel=decode_attention_score ms=0.0040
+BENCH backend=hip kernel=decode_softmax ms=0.0043
+BENCH backend=hip kernel=decode_attention_value ms=0.0034
+POSITION backend=hip base=1024 B=1024
+BENCH backend=hip kernel=index_score_batch ms=2.8705
+BENCH backend=hip kernel=topk_batch ms=SKIP(pos+B<=topk)
+BENCH backend=hip kernel=attention_batch ms=67.3246
+BENCH backend=hip kernel=decode_index_score ms=0.0162
+BENCH backend=hip kernel=decode_attention_score ms=0.0899
+BENCH backend=hip kernel=decode_softmax ms=0.0075
+BENCH backend=hip kernel=decode_attention_value ms=0.5166
+POSITION backend=hip base=4096 B=1024
+BENCH backend=hip kernel=index_score_batch ms=7.4992
+BENCH backend=hip kernel=topk_batch ms=2.0066
+BENCH backend=hip kernel=attention_batch ms=95.7809
+BENCH backend=hip kernel=decode_index_score ms=0.0454
+BENCH backend=hip kernel=decode_attention_score ms=0.1627
+BENCH backend=hip kernel=decode_softmax ms=0.0088
+BENCH backend=hip kernel=decode_attention_value ms=1.0226
+POSITION backend=hip base=8192 B=1024
+BENCH backend=hip kernel=index_score_batch ms=13.9728
+BENCH backend=hip kernel=topk_batch ms=3.2772
+BENCH backend=hip kernel=attention_batch ms=99.9377
+BENCH backend=hip kernel=decode_index_score ms=0.0902
+BENCH backend=hip kernel=decode_attention_score ms=0.1619
+BENCH backend=hip kernel=decode_softmax ms=0.0105
+BENCH backend=hip kernel=decode_attention_value ms=1.0300
+DONE backend=hip

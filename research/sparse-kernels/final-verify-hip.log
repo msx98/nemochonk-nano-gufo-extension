@@ -1,0 +1,28 @@
+PASS backend=hip index_score128 len=1 max_abs_diff=7.15256e-07 limit=3.15932e-05
+PASS backend=hip index_score128 len=37 max_abs_diff=1.33514e-05 limit=0.000924632
+PASS backend=hip index_score128 len=8200 max_abs_diff=6.10352e-05 limit=0.00491983
+PASS backend=hip index_score_batch128 base=0 b=0 max_abs_diff=1.52588e-05 limit=0.00110235
+PASS backend=hip index_score_batch128 base=0 b=1 max_abs_diff=1.52588e-05 limit=0.00263192
+PASS backend=hip index_score_batch128 base=0 b=2 max_abs_diff=2.28882e-05 limit=0.00281191
+PASS backend=hip index_score_batch128 base=0 b=3 max_abs_diff=1.52588e-05 limit=0.00162807
+PASS backend=hip index_score_batch128 base=37 b=0 max_abs_diff=2.28882e-05 limit=0.00196136
+PASS backend=hip index_score_batch128 base=37 b=1 max_abs_diff=3.00407e-05 limit=0.00280872
+PASS backend=hip index_score_batch128 base=37 b=2 max_abs_diff=6.10352e-05 limit=0.00292859
+PASS backend=hip index_score_batch128 base=2049 b=0 max_abs_diff=3.8147e-05 limit=0.00290612
+PASS backend=hip index_score_batch128 base=2049 b=1 max_abs_diff=6.10352e-05 limit=0.00388695
+PASS backend=hip topk quantized_ties len=2051 exact_order
+PASS backend=hip topk all_equal len=3000 exact_order
+PASS backend=hip topk threshold_needed_one len=2050 exact_order
+PASS backend=hip topk threshold_many_ties len=2055 exact_order
+PASS backend=hip topk extremes_ties len=2100 exact_order
+PASS backend=hip attention_mqa16 base=0 B=1 identity max_abs_diff=0 limit=0.0565
+PASS backend=hip attention_mqa16 base=37 B=2 identity max_abs_diff=0.000801086 limit=0.2245
+PASS backend=hip attention_mqa16 base=2046 B=3 topk max_abs_diff=0.00991058 limit=0.2245
+PASS backend=hip attention_mqa16 base=2048 B=2 topk max_abs_diff=0.0085144 limit=0.2245
+PASS backend=hip decode_attention_score selected=1 max_abs_diff=0 limit=0.001
+PASS backend=hip decode_attention_value selected=1 max_abs_diff=0 limit=0.2245
+PASS backend=hip decode_attention_score selected=37 max_abs_diff=5.60284e-06 limit=0.001
+PASS backend=hip decode_attention_value selected=37 max_abs_diff=0.00251007 limit=0.2245
+PASS backend=hip decode_attention_score selected=2048 max_abs_diff=1.90735e-05 limit=0.001
+PASS backend=hip decode_attention_value selected=2048 max_abs_diff=0.00839233 limit=0.2245
+VERIFY ALL PASS backend=hip
