@@ -1048,6 +1048,7 @@ std::shared_ptr<gufo::ext::TextModelRunner> CreateRunner(
     auto tokenizer = TekkenTokenizer::Load(root / "tekken.json", &tokenizer_error);
     if (!tokenizer) {
       if (error != nullptr) *error = tokenizer_error;
+      ReportLoadFailure(tokenizer_error);
       return nullptr;
     }
     ForwardOptions model_options;
@@ -1068,6 +1069,7 @@ std::shared_ptr<gufo::ext::TextModelRunner> CreateRunner(
         speculative != gufo::ext::TextSpeculativeBackend::kMtp) {
       if (error != nullptr)
         *error = "nemochonk supports only MTP speculative decoding";
+      ReportLoadFailure("nemochonk supports only MTP speculative decoding");
       return nullptr;
     }
     model_options.weights.mtp =
@@ -1087,6 +1089,7 @@ std::shared_ptr<gufo::ext::TextModelRunner> CreateRunner(
         options.speculative.max_draft_tokens == 0) {
       if (error != nullptr)
         *error = "nemochonk MTP draft token limit must be positive";
+      ReportLoadFailure("nemochonk MTP draft token limit must be positive");
       return nullptr;
     }
     auto model = ForwardModel::Open(model_options);
@@ -1098,6 +1101,7 @@ std::shared_ptr<gufo::ext::TextModelRunner> CreateRunner(
     if (model_options.weights.mtp && draft_depth == 0) {
       if (error != nullptr)
         *error = "nemochonk checkpoint has no MTP draft depth";
+      ReportLoadFailure("nemochonk checkpoint has no MTP draft depth");
       return nullptr;
     }
     return std::make_shared<NemoRunner>(
@@ -1105,6 +1109,8 @@ std::shared_ptr<gufo::ext::TextModelRunner> CreateRunner(
         model_options.kernel_directory, draft_depth);
   } catch (const std::exception& e) {
     if (error != nullptr) *error = e.what();
+    const std::string message = e.what();
+    if (message.rfind("NemoChonk residency", 0) != 0) ReportLoadFailure(message);
     return nullptr;
   }
 }

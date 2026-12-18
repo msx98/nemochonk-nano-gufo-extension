@@ -9,6 +9,16 @@
 #include <map>
 #include <stdexcept>
 #include <utility>
+#include <string_view>
+#if defined(__has_include)
+#if __has_include("src/runtime/logging/model_load_progress.hpp")
+#include "src/runtime/logging/model_load_progress.hpp"
+#define NEMOCHONK_HAS_LOAD_PROGRESS 1
+#elif __has_include("gufo/ext/internal/runtime/logging/model_load_progress.hpp")
+#include "gufo/ext/internal/runtime/logging/model_load_progress.hpp"
+#define NEMOCHONK_HAS_LOAD_PROGRESS 1
+#endif
+#endif
 
 namespace nemochonk {
 namespace {
@@ -20,6 +30,25 @@ std::uint64_t Align(std::uint64_t bytes) {
   Require(bytes <= std::numeric_limits<std::uint64_t>::max() - kAlignment,
           "arena size overflow");
   return (bytes + kAlignment - 1) & ~(kAlignment - 1);
+}
+std::string_view DeviceStage(Device device) {
+  return device == Device::kRocm ? std::string_view("rocm:0") : std::string_view("cuda:0");
+}
+void EmitLoadProgress(std::string_view stage, std::uint64_t completed,
+                      std::uint64_t total, std::size_t tensors,
+                      std::size_t total_tensors, bool final) {
+  double value = total == 0 ? (final ? 1.0 : 0.0)
+                            : std::min(1.0, double(completed) / double(total));
+  if (!final) value = std::min(value, 0.999999);
+  std::fprintf(stderr,
+      "load_progress stage=%.*s value=%.6f bytes=%llu total_bytes=%llu tensors=%zu total_tensors=%zu\n",
+      int(stage.size()), stage.data(), value,
+      static_cast<unsigned long long>(completed),
+      static_cast<unsigned long long>(total), tensors, total_tensors);
+  std::fflush(stderr);
+#ifdef NEMOCHONK_HAS_LOAD_PROGRESS
+  gufo::runtime::ReportModelLoad(stage, value);
+#endif
 }
 bool Vision(std::string_view name) {
   return name.starts_with("vision_") || name.starts_with("patch_merger.") ||
@@ -66,6 +95,12 @@ void TransposeUpload(const Checkpoint& checkpoint, const TensorView& tensor,
   }
 }
 }  // namespace
+void ReportLoadFailure(std::string_view reason) {
+  std::fprintf(stderr, "NemoChonk residency failed: stage=load_failed error=%.*s\n",
+               int(reason.size()), reason.data());
+  std::fflush(stderr);
+  EmitLoadProgress("load_failed", 0, 0, 0, 0, false);
+}
 bool DenseGemmWeightName(std::string_view name) {
   if (!name.ends_with(".weight") || name == "tok_embeddings.weight") return false;
   if (Vision(name) || name.find("conv1d") != std::string_view::npos) return false;
@@ -208,6 +243,11 @@ PlacementPlan PlanResident(const Checkpoint& checkpoint, PlacementOptions option
 ResidentWeights::ResidentWeights(const Checkpoint& checkpoint, const PlacementPlan& plan,
                                  const DeviceAllocator& rocm, const DeviceAllocator& cuda,
                                  std::size_t staging_bytes, bool transpose_rocm_dense) {
+  std::uint64_t planned_bytes[2] = {0, 0};
+  std::uint64_t loaded_bytes[2] = {0, 0};
+  std::size_t planned_tensors[2] = {0, 0};
+  std::size_t loaded_tensors[2] = {0, 0};
+  try {
   Require(staging_bytes > 0, "staging buffer must be nonzero");
   auto ops = [&](Device device) -> const DeviceAllocator& {
     return device == Device::kRocm ? rocm : cuda;
@@ -237,6 +277,19 @@ ResidentWeights::ResidentWeights(const Checkpoint& checkpoint, const PlacementPl
                           name.starts_with("mtp_") ? plan.mtp :
                           Vision(name) ? plan.vision : true;
     Require(seen.contains(name) == required, "incorrect tensor selection: " + name);
+  }
+  for (const auto& arena : plan.arenas) {
+    const int index = arena.device == Device::kRocm ? 0 : 1;
+    for (const auto& entry : arena.tensors) {
+      planned_bytes[index] += checkpoint.At(entry.name).size_bytes;
+      ++planned_tensors[index];
+    }
+  }
+  for (int index = 0; index < 2; ++index) {
+    if (planned_bytes[index] == 0 && planned_tensors[index] == 0) continue;
+    EmitLoadProgress(DeviceStage(index == 0 ? Device::kRocm : Device::kCuda),
+                     loaded_bytes[index], planned_bytes[index], loaded_tensors[index],
+                     planned_tensors[index], false);
   }
   for (const auto& arena : plan.arenas) {
     const auto& allocator = ops(arena.device);
@@ -302,12 +355,18 @@ ResidentWeights::ResidentWeights(const Checkpoint& checkpoint, const PlacementPl
     const auto& tensor = *item.tensor;
     const auto& arena = plan.arenas[item.arena];
     auto* allocation = allocations_[item.arena].get();
+    const int device_index = arena.device == Device::kRocm ? 0 : 1;
     const bool transpose = arena.device == Device::kRocm &&
         should_transpose(*item.name, tensor);
     if (transpose) {
       TransposeUpload(checkpoint, tensor, ops(arena.device), allocation, item.offset,
                       buffer, transposed);
       loaded += tensor.size_bytes;
+      loaded_bytes[device_index] += tensor.size_bytes;
+      ++loaded_tensors[device_index];
+      EmitLoadProgress(DeviceStage(arena.device), loaded_bytes[device_index],
+                       planned_bytes[device_index], loaded_tensors[device_index],
+                       planned_tensors[device_index], false);
       if (trace && loaded >= next_report) {
         const auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
         std::fprintf(stderr, "NemoChonk residency: %llu/%llu MiB %.1f MiB/s\n",
@@ -324,8 +383,14 @@ ResidentWeights::ResidentWeights(const Checkpoint& checkpoint, const PlacementPl
       const auto chunk = std::span(buffer).first(size);
       checkpoint.Read(tensor, offset, chunk);
       ops(arena.device).upload(allocation, item.offset + offset, chunk);
+      const bool tensor_complete = offset + size >= tensor.size_bytes;
       offset += size;
       loaded += size;
+      loaded_bytes[device_index] += size;
+      if (tensor_complete) ++loaded_tensors[device_index];
+      EmitLoadProgress(DeviceStage(arena.device), loaded_bytes[device_index],
+                       planned_bytes[device_index], loaded_tensors[device_index],
+                       planned_tensors[device_index], false);
       if (trace && loaded >= next_report) {
         const auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
         std::fprintf(stderr, "NemoChonk residency: %llu/%llu MiB %.1f MiB/s\n",
@@ -338,11 +403,33 @@ ResidentWeights::ResidentWeights(const Checkpoint& checkpoint, const PlacementPl
     }
   }
   Require(tensors_.size() == plan.tensor_count, "incomplete upload");
+  for (int index = 0; index < 2; ++index) {
+    if (planned_bytes[index] == 0 && planned_tensors[index] == 0) continue;
+    EmitLoadProgress(DeviceStage(index == 0 ? Device::kRocm : Device::kCuda),
+                     planned_bytes[index], planned_bytes[index], planned_tensors[index],
+                     planned_tensors[index], true);
+  }
   if (trace) {
     const auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     std::fprintf(stderr, "NemoChonk residency: uploaded %llu bytes in %.2f s\n",
                  static_cast<unsigned long long>(loaded), seconds);
     std::fflush(stderr);
+  }  } catch (const std::exception& e) {
+    std::fprintf(stderr, "NemoChonk residency failed: stage=load_failed error=%s\n", e.what());
+    std::fflush(stderr);
+    EmitLoadProgress("load_failed", loaded_bytes[0] + loaded_bytes[1],
+                     planned_bytes[0] + planned_bytes[1],
+                     loaded_tensors[0] + loaded_tensors[1],
+                     planned_tensors[0] + planned_tensors[1], false);
+    throw;
+  } catch (...) {
+    std::fprintf(stderr, "NemoChonk residency failed: stage=load_failed error=unknown\n");
+    std::fflush(stderr);
+    EmitLoadProgress("load_failed", loaded_bytes[0] + loaded_bytes[1],
+                     planned_bytes[0] + planned_bytes[1],
+                     loaded_tensors[0] + loaded_tensors[1],
+                     planned_tensors[0] + planned_tensors[1], false);
+    throw;
   }
 }
 const DeviceTensor* ResidentWeights::Find(std::string_view name) const {

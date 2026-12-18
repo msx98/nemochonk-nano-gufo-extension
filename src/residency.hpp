@@ -3,6 +3,7 @@
 
 #include <functional>
 #include <memory>
+#include <string_view>
 #include <unordered_map>
 
 namespace nemochonk {
@@ -57,6 +58,7 @@ struct DeviceTensor {
   gufo::safetensors::Dtype type{};
   std::vector<std::uint64_t> shape;
 };
+void ReportLoadFailure(std::string_view reason);
 bool DenseGemmWeightName(std::string_view name);
 class ResidentWeights {
  public:
