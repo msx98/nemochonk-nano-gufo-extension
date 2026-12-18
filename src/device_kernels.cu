@@ -269,10 +269,44 @@ __global__ void prepack_mxfp8(Call a) {
   const float q = s == 0.f ? 0.f : e4m3(pack_e4m3(v / s)) * s;
   w[i] = bf16_bits(q);
 }
+__global__ void prepack_mxfp8_tn(Call a) {
+  const int64_t total = a.n[0] * a.n[1];
+  const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= total) return;
+  const int rows = int(a.n[0]);
+  const int k = int(i / rows);
+  const int n = int(i - int64_t(k) * rows);
+  auto* w = P<uint16_t>(a, 0);
+  const auto* scales = P<float>(a, 1);
+  const float s = scales[int64_t(k / 32) * rows + n];
+  const float v = bf16(w[i]);
+  const float q = s == 0.f ? 0.f : e4m3(pack_e4m3(v / s)) * s;
+  w[i] = bf16_bits(q);
+}
 __global__ void cast_bf16(Call a) {
   const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i >= a.n[0]) return;
   P<uint16_t>(a, 1)[i] = bf16_bits(P<float>(a, 0)[i]);
+}
+__device__ float warp_max_value(float v) {
+#if defined(__HIPCC__)
+  for (int off = 16; off > 0; off >>= 1) v = fmaxf(v, __shfl_xor(v, off, 32));
+#else
+  for (int off = 16; off > 0; off >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, off, 32));
+#endif
+  return v;
+}
+__global__ void quant_cast_bf16(Call a) {
+  const int g = int(blockIdx.x) * (blockDim.x / 32) + int(threadIdx.x) / 32;
+  const int lane = int(threadIdx.x) & 31;
+  const int64_t idx = int64_t(g) * 32 + lane;
+  const int64_t count = a.n[0];
+  const bool active = idx < count;
+  const float v = active ? P<float>(a, 0)[idx] : 0.f;
+  const float s = block_scale(warp_max_value(fabsf(v)));
+  if (!active) return;
+  const float q = s == 0.f ? 0.f : e4m3(pack_e4m3(v / s)) * s;
+  P<uint16_t>(a, 1)[idx] = bf16_bits(q);
 }
 __global__ void gemv_opt(Call a) {
   const int rows = int(a.n[0]), cols = int(a.n[1]);
@@ -302,6 +336,98 @@ __global__ void gemv_opt(Call a) {
 #endif
   for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(shfl_mask, acc, off, 32);
   if (lane == 0) P<float>(a, 2)[row] = acc;
+}
+template<bool Split>
+__global__ void gemv_tn_scalar(Call a, int splits) {
+  const int rows = int(a.n[0]), cols = int(a.n[1]);
+  const int c = int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x);
+  if (c >= rows) return;
+  const int sp = Split ? int(blockIdx.y) : 0;
+  const int k0 = Split ? int(int64_t(sp) * cols / splits) : 0;
+  const int k1 = Split ? int(int64_t(sp + 1) * cols / splits) : cols;
+  const auto* wt = P<uint16_t>(a, 0);
+  const auto* x = P<float>(a, 1);
+  float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+  int k = k0;
+  for (; k + 3 < k1; k += 4) {
+    const uint32_t u0 = uint32_t(wt[int64_t(k) * rows + c]) << 16;
+    const uint32_t u1 = uint32_t(wt[int64_t(k + 1) * rows + c]) << 16;
+    const uint32_t u2 = uint32_t(wt[int64_t(k + 2) * rows + c]) << 16;
+    const uint32_t u3 = uint32_t(wt[int64_t(k + 3) * rows + c]) << 16;
+    a0 = fmaf(__uint_as_float(u0), x[k], a0);
+    a1 = fmaf(__uint_as_float(u1), x[k + 1], a1);
+    a2 = fmaf(__uint_as_float(u2), x[k + 2], a2);
+    a3 = fmaf(__uint_as_float(u3), x[k + 3], a3);
+  }
+  for (; k < k1; ++k) {
+    const uint32_t u = uint32_t(wt[int64_t(k) * rows + c]) << 16;
+    a0 = fmaf(__uint_as_float(u), x[k], a0);
+  }
+  const float v = (a0 + a1) + (a2 + a3);
+  if (Split) P<float>(a, 3)[int64_t(sp) * rows + c] = v;
+  else P<float>(a, 2)[c] = v;
+}
+template<bool Split>
+__global__ void gemv_tn_vec(Call a, int splits) {
+  const int rows = int(a.n[0]), cols = int(a.n[1]);
+  const int c = (int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x)) * 8;
+  if (c >= rows) return;
+  const int sp = Split ? int(blockIdx.y) : 0;
+  const int k0 = Split ? int(int64_t(sp) * cols / splits) : 0;
+  const int k1 = Split ? int(int64_t(sp + 1) * cols / splits) : cols;
+  const auto* wt = P<uint16_t>(a, 0);
+  const auto* x = P<float>(a, 1);
+  float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  for (int k = k0; k < k1; ++k) {
+    const uint4 raw = *reinterpret_cast<const uint4*>(wt + int64_t(k) * rows + c);
+    const uint16_t* e = reinterpret_cast<const uint16_t*>(&raw);
+    const float xv = x[k];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const uint32_t u = uint32_t(e[j]) << 16;
+      acc[j] = fmaf(__uint_as_float(u), xv, acc[j]);
+    }
+  }
+  if (Split) {
+    float* dst = P<float>(a, 3) + int64_t(sp) * rows + c;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) dst[j] = acc[j];
+  } else {
+    float* dst = P<float>(a, 2) + c;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) dst[j] = acc[j];
+  }
+}
+__global__ void gemv_tn_reduce(Call a, int splits) {
+  const int rows = int(a.n[0]);
+  const int c = int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x);
+  if (c >= rows) return;
+  const auto* part = P<float>(a, 3);
+  float v = 0.f;
+  for (int s = 0; s < splits; ++s) v += part[int64_t(s) * rows + c];
+  P<float>(a, 2)[c] = v;
+}
+int launch_gemv_tn(const Call& a) {
+  if (a.n[0] <= 0 || a.n[1] <= 0) return -1;
+  const int rows = int(a.n[0]);
+  const int splits = nemochonk::gpu::GemvTransposedSplits(a.n[0]);
+  const bool vec = rows >= 16384 && (rows & 7) == 0 &&
+      (reinterpret_cast<std::uintptr_t>(a.p[0]) & 15u) == 0;
+  if (splits <= 1) {
+    if (vec) gemv_tn_vec<false><<<(rows / 8 + 127) / 128, 128>>>(a, splits);
+    else gemv_tn_scalar<false><<<(rows + 127) / 128, 128>>>(a, splits);
+  } else {
+    if (a.p[3] == nullptr) return -1;
+    if (vec) {
+      const int cb = (rows / 8 + 127) / 128;
+      gemv_tn_vec<true><<<dim3(cb, splits), 128>>>(a, splits);
+    } else {
+      const int cb = (rows + 127) / 128;
+      gemv_tn_scalar<true><<<dim3(cb, splits), 128>>>(a, splits);
+    }
+    gemv_tn_reduce<<<(rows + 127) / 128, 128>>>(a, splits);
+  }
+  return int(RT(GetLastError)());
 }
 __global__ void relu(Call a) {
   int i=blockIdx.x*blockDim.x+threadIdx.x;
@@ -947,6 +1073,28 @@ int dense_gemm(const void* w,const void* x,void* y,int64_t N,int64_t K,int64_t B
   }
   return int(RT(GetLastError)());
 }
+int dense_gemm_tn(const void* w,const void* x,void* y,int64_t N,int64_t K,int64_t B,int ordinal) {
+  std::lock_guard<std::mutex> lock(g_dense_mutex);
+  rocblas_handle h=dense_handle(ordinal);
+  if(!h) {
+    std::snprintf(g_dense_error,sizeof(g_dense_error),"rocblas_create_handle failed device=%d",ordinal);
+    return -1000;
+  }
+  const float alpha=1.f, beta=0.f;
+  const auto st=rocblas_gemm_ex(h,rocblas_operation_none,rocblas_operation_none,
+      (rocblas_int)N,(rocblas_int)B,(rocblas_int)K,&alpha,
+      w,rocblas_datatype_bf16_r,(rocblas_int)N,
+      x,rocblas_datatype_bf16_r,(rocblas_int)K,
+      &beta,
+      y,rocblas_datatype_f32_r,(rocblas_int)N,
+      y,rocblas_datatype_f32_r,(rocblas_int)N,
+      rocblas_datatype_f32_r,rocblas_gemm_algo_standard,0,0);
+  if(st!=rocblas_status_success) {
+    std::snprintf(g_dense_error,sizeof(g_dense_error),"rocblas_gemm_ex(TN) failed status=%d N=%lld K=%lld B=%lld",int(st),(long long)N,(long long)K,(long long)B);
+    return -1000-int(st);
+  }
+  return int(RT(GetLastError)());
+}
 #else
 struct DenseSlot { int ordinal=-1; cublasHandle_t handle=nullptr; };
 DenseSlot g_dense_slots[16];
@@ -976,6 +1124,25 @@ int dense_gemm(const void* w,const void* x,void* y,int64_t N,int64_t K,int64_t B
       CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT_TENSOR_OP);
   if(st!=CUBLAS_STATUS_SUCCESS) {
     std::snprintf(g_dense_error,sizeof(g_dense_error),"cublasGemmEx failed status=%d N=%lld K=%lld B=%lld",int(st),(long long)N,(long long)K,(long long)B);
+    return -1000-int(st);
+  }
+  return int(RT(GetLastError)());
+}
+int dense_gemm_tn(const void* w,const void* x,void* y,int64_t N,int64_t K,int64_t B,int ordinal) {
+  std::lock_guard<std::mutex> lock(g_dense_mutex);
+  cublasHandle_t h=dense_handle(ordinal);
+  if(!h) {
+    std::snprintf(g_dense_error,sizeof(g_dense_error),"cublasCreate failed device=%d",ordinal);
+    return -1000;
+  }
+  const float alpha=1.f, beta=0.f;
+  const auto st=cublasGemmEx(h,CUBLAS_OP_N,CUBLAS_OP_N,(int)N,(int)B,(int)K,&alpha,
+      w,CUDA_R_16BF,(int)N,
+      x,CUDA_R_16BF,(int)K,
+      &beta,y,CUDA_R_32F,(int)N,
+      CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+  if(st!=CUBLAS_STATUS_SUCCESS) {
+    std::snprintf(g_dense_error,sizeof(g_dense_error),"cublasGemmEx(TN) failed status=%d N=%lld K=%lld B=%lld",int(st),(long long)N,(long long)K,(long long)B);
     return -1000-int(st);
   }
   return int(RT(GetLastError)());
@@ -1077,8 +1244,27 @@ extern "C" int nc_launch(int ordinal,int opcode,const Call* p) {
       }
       break;
     }
+    case Op::kGemmTn: {
+      if(a.p[3]==nullptr && a.n[0]>0 && a.n[1]>0 && a.n[2]>0) {
+        const int st=dense_gemm_tn(a.p[0],a.p[1],a.p[2],a.n[0],a.n[1],a.n[2],ordinal);
+        if(st)return st;
+      } else return -1;
+      break;
+    }
+    case Op::kGemvTn: {
+      const int st=launch_gemv_tn(a);
+      if(st)return st;
+      break;
+    }
+    case Op::kPrepackMxfp8Tn: prepack_mxfp8_tn<<<blocks(a.n[0]*a.n[1]),T>>>(a);break;
     case Op::kPrepackMxfp8: prepack_mxfp8<<<blocks(a.n[0]*a.n[1]),T>>>(a);break;
     case Op::kCastBf16: cast_bf16<<<blocks(a.n[0]),T>>>(a);break;
+    case Op::kQuantCastBf16: {
+      const int warps=T/32;
+      const int64_t groups=a.n[0]/32;
+      quant_cast_bf16<<<int((groups+warps-1)/warps),T>>>(a);
+      break;
+    }
     case Op::kGemmScalar: {
       const int st=launch_gemm_scalar(a);
       if(st)return st;
@@ -1178,6 +1364,13 @@ extern "C" int nc_sort(int ordinal,int count,void* work,size_t bytes,const float
 }
 extern "C" const char* nc_dense_backend() {
   return DENSE_BACKEND_NAME;
+}
+extern "C" int nc_dense_transposed_weights() {
+#if defined(__HIPCC__)
+  return 1;
+#else
+  return 0;
+#endif
 }
 extern "C" const char* nc_error(int status) {
   if(status<=-1000) return g_dense_error[0]?g_dense_error:"dense blas error";

@@ -1,0 +1,18 @@
+PASS reject_or_accept_offset
+PASS reject_or_accept_offset
+PASS reject_or_accept_offset
+PASS reject_or_accept_offset
+PASS full_acceptance
+PASS eos_offset
+PASS eos_offset
+PASS eos_offset
+PASS max_tokens_cap
+PASS single_token_no_mtp_equivalence
+PASS transaction_prefix_equivalence
+PASS transaction_prefix_equivalence
+PASS transaction_prefix_equivalence
+PASS transaction_prefix_equivalence
+PASS mtp_prefill_valid_partial_and_offset
+PASS mtp_prefill_invalid_bounds
+PASS mtp_prefill_invalid_token
+MTP BATCH TEST PASS

@@ -184,6 +184,128 @@ void TestGemm(int rows, int cols, int batch, bool scales) {
             << " tol=" << tolerance << " argmax_ok=" << argmax_ok << "\n";
 }
 
+void TestGemmTransposed(int rows, int cols, int batch, bool scales) {
+  std::mt19937 rng(4321 + rows * 31 + cols + batch * 7 + int(scales));
+  std::uniform_real_distribution<float> dist(-1.f, 1.f);
+  std::vector<std::uint16_t> weight(std::size_t(rows) * cols);
+  for (auto& value : weight) value = Bf16Bits(dist(rng));
+  std::vector<float> scale;
+  if (scales) {
+    scale.resize(std::size_t(rows) * (cols / 32));
+    for (std::size_t i = 0; i < scale.size(); ++i)
+      scale[i] = std::ldexp(1.f, int(i % 5) - 2);
+  }
+  std::vector<float> x(std::size_t(batch) * cols);
+  for (auto& value : x) value = dist(rng);
+  std::vector<std::uint16_t> wt(weight.size());
+  for (int r = 0; r < rows; ++r)
+    for (int c = 0; c < cols; ++c) wt[std::size_t(c) * rows + r] = weight[std::size_t(r) * cols + c];
+  std::vector<float> st;
+  if (scales) {
+    st.resize(scale.size());
+    const int gc = cols / 32;
+    for (int r = 0; r < rows; ++r)
+      for (int c = 0; c < gc; ++c) st[std::size_t(c) * rows + r] = scale[std::size_t(r) * gc + c];
+  }
+  DeviceBuffer dw(weight.size() * 2), dwt(wt.size() * 2);
+  DeviceBuffer ds(scales ? scale.size() * 4 : 4), dst(scales ? st.size() * 4 : 4);
+  DeviceBuffer dx(x.size() * 4), dq(x.size() * 4), dxb(x.size() * 2);
+  DeviceBuffer dxb_old(x.size() * 2);
+  DeviceBuffer dy(std::size_t(batch) * rows * 4), dyref(std::size_t(batch) * rows * 4);
+  dw.Upload(weight.data(), weight.size() * 2);
+  dwt.Upload(wt.data(), wt.size() * 2);
+  dx.Upload(x.data(), x.size() * 4);
+  if (scales) {
+    ds.Upload(scale.data(), scale.size() * 4);
+    dst.Upload(st.data(), st.size() * 4);
+    Run(Op::kQuantRound, {dx.ptr, dq.ptr}, {std::int64_t(batch) * cols, 32}, {0.f});
+    Run(Op::kPrepackMxfp8, {dw.ptr, ds.ptr}, {rows, cols});
+    Run(Op::kPrepackMxfp8Tn, {dwt.ptr, dst.ptr}, {rows, cols});
+    Run(Op::kQuantCastBf16, {dx.ptr, dxb.ptr}, {std::int64_t(batch) * cols});
+    Run(Op::kCastBf16, {dq.ptr, dxb_old.ptr}, {std::int64_t(batch) * cols});
+    std::vector<std::uint16_t> a(std::size_t(batch) * cols), b(a.size());
+    dxb.Download(a.data(), a.size() * 2);
+    dxb_old.Download(b.data(), b.size() * 2);
+    for (std::size_t i = 0; i < a.size(); ++i)
+      if (a[i] != b[i]) throw std::runtime_error("quant_cast_bf16 mismatch");
+    Run(Op::kGemm, {dw.ptr, dxb.ptr, dyref.ptr, nullptr}, {rows, cols, batch});
+  } else {
+    Run(Op::kCastBf16, {dx.ptr, dxb.ptr}, {std::int64_t(batch) * cols});
+    Run(Op::kGemm, {dw.ptr, dxb.ptr, dyref.ptr, nullptr}, {rows, cols, batch});
+  }
+  Run(Op::kGemmTn, {dwt.ptr, dxb.ptr, dy.ptr, nullptr}, {rows, cols, batch});
+  std::vector<float> got(std::size_t(batch) * rows), ref(got.size());
+  dy.Download(got.data(), got.size() * 4);
+  dyref.Download(ref.data(), ref.size() * 4);
+  const float diff = MaxDiff(got, ref);
+  float max_ref = 0.f;
+  for (float v : ref) max_ref = std::max(max_ref, std::fabs(v));
+  const float tol = 2e-3f * std::max(1.f, max_ref);
+  if (diff > tol)
+    throw std::runtime_error("gemm_tn mismatch rows=" + std::to_string(rows) +
+                             " cols=" + std::to_string(cols) + " max_abs=" +
+                             std::to_string(diff) + " tol=" + std::to_string(tol));
+  std::cout << "PASS gemm_tn rows=" << rows << " cols=" << cols << " batch=" << batch
+            << " scales=" << scales << " max_abs=" << diff << " tol=" << tol << "\n";
+}
+
+void TestGemvTransposed(int rows, int cols, bool scales) {
+  std::mt19937 rng(9876 + rows * 13 + cols + int(scales));
+  std::uniform_real_distribution<float> dist(-1.f, 1.f);
+  std::vector<std::uint16_t> weight(std::size_t(rows) * cols);
+  for (auto& value : weight) value = Bf16Bits(dist(rng) * 0.25f);
+  std::vector<float> scale;
+  if (scales) {
+    scale.resize(std::size_t(rows) * (cols / 32));
+    for (std::size_t i = 0; i < scale.size(); ++i)
+      scale[i] = std::ldexp(1.f, int(i % 5) - 2);
+  }
+  std::vector<float> x(cols);
+  for (auto& value : x) value = dist(rng);
+  std::vector<std::uint16_t> wt(weight.size());
+  for (int r = 0; r < rows; ++r)
+    for (int c = 0; c < cols; ++c) wt[std::size_t(c) * rows + r] = weight[std::size_t(r) * cols + c];
+  std::vector<float> st;
+  if (scales) {
+    st.resize(scale.size());
+    const int gc = cols / 32;
+    for (int r = 0; r < rows; ++r)
+      for (int c = 0; c < gc; ++c) st[std::size_t(c) * rows + r] = scale[std::size_t(r) * gc + c];
+  }
+  DeviceBuffer dw(weight.size() * 2), dwt(wt.size() * 2);
+  DeviceBuffer ds(scales ? scale.size() * 4 : 4), dst(scales ? st.size() * 4 : 4);
+  DeviceBuffer dx(cols * 4), dq(cols * 4), dy(rows * 4), dyref(rows * 4);
+  dw.Upload(weight.data(), weight.size() * 2);
+  dwt.Upload(wt.data(), wt.size() * 2);
+  dx.Upload(x.data(), x.size() * 4);
+  void* input = dx.ptr;
+  if (scales) {
+    ds.Upload(scale.data(), scale.size() * 4);
+    dst.Upload(st.data(), st.size() * 4);
+    Run(Op::kQuantRound, {dx.ptr, dq.ptr}, {cols, 32}, {0.f});
+    Run(Op::kPrepackMxfp8, {dw.ptr, ds.ptr}, {rows, cols});
+    Run(Op::kPrepackMxfp8Tn, {dwt.ptr, dst.ptr}, {rows, cols});
+    input = dq.ptr;
+  }
+  Run(Op::kGemv, {dw.ptr, input, dyref.ptr, nullptr}, {rows, cols});
+  const std::size_t ws_bytes = nemochonk::gpu::GemvTransposedWorkspaceBytes(rows);
+  DeviceBuffer dws(std::max<std::size_t>(4, ws_bytes));
+  Run(Op::kGemvTn, {dwt.ptr, input, dy.ptr, dws.ptr}, {rows, cols});
+  std::vector<float> got(rows), ref(rows);
+  dy.Download(got.data(), got.size() * 4);
+  dyref.Download(ref.data(), ref.size() * 4);
+  const float diff = MaxDiff(got, ref);
+  float max_ref = 0.f;
+  for (float v : ref) max_ref = std::max(max_ref, std::fabs(v));
+  const float tol = 2e-3f * std::max(1.f, max_ref);
+  if (diff > tol)
+    throw std::runtime_error("gemv_tn mismatch rows=" + std::to_string(rows) +
+                             " cols=" + std::to_string(cols) + " max_abs=" +
+                             std::to_string(diff) + " tol=" + std::to_string(tol));
+  std::cout << "PASS gemv_tn rows=" << rows << " cols=" << cols << " scales=" << scales
+            << " ws_bytes=" << ws_bytes << " max_abs=" << diff << " tol=" << tol << "\n";
+}
+
 void TestWide() {
   constexpr int B = 3, S = 3, W = 40;
   std::mt19937 rng(99);
@@ -335,7 +457,14 @@ void TestQuant() {
     sy.Download(&single[std::size_t(t) * W], W * 4);
   }
   if (MaxDiff(batch, single) != 0.f) throw std::runtime_error("quant mismatch");
-  std::cout << "PASS quant_round contiguous batch groups exact\n";
+  DeviceBuffer dbf(batch.size() * 2), dbf2(batch.size() * 2);
+  Run(Op::kCastBf16, {dy.ptr, dbf2.ptr}, {B * W});
+  Run(Op::kQuantCastBf16, {dx.ptr, dbf.ptr}, {B * W});
+  std::vector<std::uint16_t> fused(batch.size()), split(batch.size());
+  dbf.Download(fused.data(), fused.size() * 2);
+  dbf2.Download(split.data(), split.size() * 2);
+  if (fused != split) throw std::runtime_error("quant_cast mismatch");
+  std::cout << "PASS quant_round contiguous batch groups exact, quant_cast fused exact\n";
 }
 }  // namespace
 
@@ -346,6 +475,16 @@ int main() {
     TestGemm(16, 256, 7, true);
     TestGemm(8, 4096, 64, true);
     TestGemm(4, 12288, 8, true);
+    TestGemmTransposed(16, 256, 7, false);
+    TestGemmTransposed(16, 256, 7, true);
+    TestGemmTransposed(8, 4096, 64, true);
+    TestGemmTransposed(4, 12288, 8, true);
+    TestGemvTransposed(128, 3072, false);
+    TestGemvTransposed(128, 3072, true);
+    TestGemvTransposed(3072, 768, true);
+    TestGemvTransposed(4096, 3072, true);
+    TestGemvTransposed(16384, 256, true);
+    TestGemvTransposed(131072, 32, false);
     TestWide();
     TestRoute();
     TestArgmax();

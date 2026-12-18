@@ -1,0 +1,22 @@
+DENSE BENCH backend=cuda:cublas:bf16 device=0
+SHAPE N=1024 K=1024 backend=cuda:cublas:bf16
+B=1 max_abs=1.90735e-06 max_rel=9.16758e-05 argmax_ok=yes pass=yes new_ms=0.0039936 scalar_ms=0.012288 speedup=3.07692 new_gflops=525.128 scalar_gflops=170.667
+B=16 max_abs=3.8147e-06 max_rel=7.28067e-05 argmax_ok=yes pass=yes new_ms=0.0065536 scalar_ms=0.045056 speedup=6.875 new_gflops=5120 scalar_gflops=744.727
+B=64 max_abs=7.62939e-06 max_rel=0.000478011 argmax_ok=yes pass=yes new_ms=0.0073728 scalar_ms=0.152917 speedup=20.7407 new_gflops=18204.4 scalar_gflops=877.714
+B=256 max_abs=7.62939e-06 max_rel=0.000334225 argmax_ok=yes pass=yes new_ms=0.0088064 scalar_ms=0.588459 speedup=66.8217 new_gflops=60963.7 scalar_gflops=912.334
+SHAPE N=4096 K=4096 backend=cuda:cublas:bf16
+B=1 max_abs=7.62939e-06 max_rel=0.00138696 argmax_ok=yes pass=yes new_ms=0.0310272 scalar_ms=0.116736 speedup=3.76238 new_gflops=1081.45 scalar_gflops=287.439
+B=16 max_abs=2.28882e-05 max_rel=0.00164474 argmax_ok=yes pass=yes new_ms=0.021408 scalar_ms=0.431787 speedup=20.1694 new_gflops=25078 scalar_gflops=1243.37
+B=64 max_abs=1.52588e-05 max_rel=0.00199867 argmax_ok=yes pass=yes new_ms=0.0233888 scalar_ms=1.44247 speedup=61.6737 new_gflops=91816.8 scalar_gflops=1488.75
+B=256 max_abs=3.8147e-05 max_rel=0.0289017 argmax_ok=yes pass=yes new_ms=0.0580608 scalar_ms=5.62995 speedup=96.9665 new_gflops=147947 scalar_gflops=1525.76
+SHAPE N=12288 K=4096 backend=cuda:cublas:bf16
+B=1 max_abs=7.62939e-06 max_rel=0.000338868 argmax_ok=yes pass=yes new_ms=0.161203 scalar_ms=0.360448 speedup=2.23599 new_gflops=624.45 scalar_gflops=279.273
+B=16 max_abs=3.05176e-05 max_rel=0.0232558 argmax_ok=yes pass=yes new_ms=0.166605 scalar_ms=1.43027 speedup=8.58482 new_gflops=9667.26 scalar_gflops=1126.09
+B=64 max_abs=3.8147e-05 max_rel=0.0444444 argmax_ok=yes pass=yes new_ms=0.18217 scalar_ms=4.36531 speedup=23.9629 new_gflops=35365.1 scalar_gflops=1475.83
+B=256 max_abs=3.8147e-05 max_rel=0.0833333 argmax_ok=yes pass=yes new_ms=0.22743 scalar_ms=17.1008 speedup=75.1914 new_gflops=113309 scalar_gflops=1506.94
+SHAPE N=4096 K=12288 backend=cuda:cublas:bf16
+B=1 max_abs=1.52588e-05 max_rel=0.000551116 argmax_ok=yes pass=yes new_ms=0.173773 scalar_ms=0.377856 speedup=2.17443 new_gflops=579.281 scalar_gflops=266.407
+B=16 max_abs=0.00012207 max_rel=0.0151515 argmax_ok=yes pass=yes new_ms=0.164864 scalar_ms=2.55727 speedup=15.5114 new_gflops=9769.34 scalar_gflops=629.817
+B=64 max_abs=0.000152588 max_rel=0.04 argmax_ok=yes pass=yes new_ms=0.169395 scalar_ms=5.62074 speedup=33.1812 new_gflops=38032.1 scalar_gflops=1146.19
+B=256 max_abs=3.05176e-05 max_rel=0.00652174 argmax_ok=yes pass=yes new_ms=0.21289 scalar_ms=18.475 speedup=86.7821 new_gflops=121048 scalar_gflops=1394.85
+DENSE BENCH PASS

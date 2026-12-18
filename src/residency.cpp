@@ -23,9 +23,54 @@ std::uint64_t Align(std::uint64_t bytes) {
 }
 bool Vision(std::string_view name) {
   return name.starts_with("vision_") || name.starts_with("patch_merger.") ||
-         name.starts_with("pre_mm_") || name.starts_with("mm_embeddings.");
+         name.starts_with("pre_mm_") || name.starts_with("mm_embeddings.") ||
+         name.starts_with("vision_language_adapter.");
+}
+void TransposeUpload(const Checkpoint& checkpoint, const TensorView& tensor,
+                     const DeviceAllocator& allocator, void* allocation,
+                     std::uint64_t base_offset, std::vector<std::uint8_t>& staging,
+                     std::vector<std::uint8_t>& transposed) {
+  const auto rows = std::size_t(tensor.shape[0]);
+  const auto cols = std::size_t(tensor.shape[1]);
+  const std::size_t elem = tensor.type == gufo::safetensors::Dtype::kF32 ? 4 : 2;
+  Require(tensor.size_bytes == rows * cols * elem, "invalid transposed tensor size");
+  transposed.resize(tensor.size_bytes);
+  const std::size_t row_bytes = cols * elem;
+  const std::size_t max_rows = staging.size() / row_bytes;
+  Require(max_rows > 0, "staging buffer smaller than transposed matrix row");
+  const std::size_t block_rows = std::min<std::size_t>(rows, std::min<std::size_t>(256, max_rows));
+  for (std::size_t r0 = 0; r0 < rows; r0 += block_rows) {
+    const std::size_t rn = std::min(block_rows, rows - r0);
+    checkpoint.Read(tensor, r0 * row_bytes, std::span(staging).first(rn * row_bytes));
+    if (elem == 2) {
+      const auto* src = reinterpret_cast<const std::uint16_t*>(staging.data());
+      auto* dst = reinterpret_cast<std::uint16_t*>(transposed.data());
+      for (std::size_t c = 0; c < cols; ++c) {
+        auto* drow = dst + c * rows + r0;
+        for (std::size_t rr = 0; rr < rn; ++rr) drow[rr] = src[rr * cols + c];
+      }
+    } else {
+      const auto* src = reinterpret_cast<const std::uint32_t*>(staging.data());
+      auto* dst = reinterpret_cast<std::uint32_t*>(transposed.data());
+      for (std::size_t c = 0; c < cols; ++c) {
+        auto* drow = dst + c * rows + r0;
+        for (std::size_t rr = 0; rr < rn; ++rr) drow[rr] = src[rr * cols + c];
+      }
+    }
+  }
+  for (std::uint64_t offset = 0; offset < tensor.size_bytes;) {
+    const auto size = std::min<std::uint64_t>(staging.size(), tensor.size_bytes - offset);
+    allocator.upload(allocation, base_offset + offset,
+                     std::span(transposed).subspan(offset, size));
+    offset += size;
+  }
 }
 }  // namespace
+bool DenseGemmWeightName(std::string_view name) {
+  if (!name.ends_with(".weight") || name == "tok_embeddings.weight") return false;
+  if (Vision(name) || name.find("conv1d") != std::string_view::npos) return false;
+  return true;
+}
 PlacementPlan PlanResident(const Checkpoint& checkpoint, PlacementOptions options) {
   const auto& c = checkpoint.config();
   const auto n = c.blocks.size();
@@ -162,7 +207,7 @@ PlacementPlan PlanResident(const Checkpoint& checkpoint, PlacementOptions option
 }
 ResidentWeights::ResidentWeights(const Checkpoint& checkpoint, const PlacementPlan& plan,
                                  const DeviceAllocator& rocm, const DeviceAllocator& cuda,
-                                 std::size_t staging_bytes) {
+                                 std::size_t staging_bytes, bool transpose_rocm_dense) {
   Require(staging_bytes > 0, "staging buffer must be nonzero");
   auto ops = [&](Device device) -> const DeviceAllocator& {
     return device == Device::kRocm ? rocm : cuda;
@@ -201,11 +246,13 @@ ResidentWeights::ResidentWeights(const Checkpoint& checkpoint, const PlacementPl
     allocations_.push_back(std::move(allocation));
   }
   std::vector<std::uint8_t> buffer(staging_bytes);
+  std::vector<std::uint8_t> transposed;
   tensors_.reserve(plan.tensor_count);
   struct LoadItem {
     const TensorView* tensor;
     std::size_t arena;
     std::uint64_t offset;
+    const std::string* name;
   };
   std::vector<LoadItem> items;
   items.reserve(plan.tensor_count);
@@ -214,7 +261,7 @@ ResidentWeights::ResidentWeights(const Checkpoint& checkpoint, const PlacementPl
     auto* allocation = allocations_[i].get();
     for (const auto& entry : arena.tensors) {
       const auto& tensor = checkpoint.At(entry.name);
-      items.push_back({&tensor, i, entry.offset});
+      items.push_back({&tensor, i, entry.offset, &entry.name});
       auto* ptr = reinterpret_cast<void*>(reinterpret_cast<std::uintptr_t>(allocation) + entry.offset);
       tensors_.emplace(entry.name, DeviceTensor{arena.device, ptr, tensor.size_bytes,
                                                  tensor.type, tensor.shape});
@@ -235,10 +282,43 @@ ResidentWeights::ResidentWeights(const Checkpoint& checkpoint, const PlacementPl
                  static_cast<unsigned long long>(plan.cuda_bytes >> 20), items.size());
     std::fflush(stderr);
   }
+  auto should_transpose = [&](const std::string& name, const TensorView& tensor) {
+    if (!transpose_rocm_dense) return false;
+    if (name.ends_with(".qscale_weight")) {
+      const auto base = name.substr(0, name.size() - 14) + ".weight";
+      if (!DenseGemmWeightName(base)) return false;
+      const auto& weight = checkpoint.At(base);
+      if (weight.type != gufo::safetensors::Dtype::kBF16 || weight.shape.size() != 2 ||
+          weight.shape[1] % 32 != 0) return false;
+      return tensor.type == gufo::safetensors::Dtype::kF32 && tensor.shape.size() == 2 &&
+             tensor.shape[0] == weight.shape[0] &&
+             tensor.shape[1] == weight.shape[1] / 32;
+    }
+    if (!DenseGemmWeightName(name)) return false;
+    return tensor.type == gufo::safetensors::Dtype::kBF16 && tensor.shape.size() == 2 &&
+           tensor.shape[0] > 0 && tensor.shape[1] > 0;
+  };
   for (const auto& item : items) {
     const auto& tensor = *item.tensor;
     const auto& arena = plan.arenas[item.arena];
     auto* allocation = allocations_[item.arena].get();
+    const bool transpose = arena.device == Device::kRocm &&
+        should_transpose(*item.name, tensor);
+    if (transpose) {
+      TransposeUpload(checkpoint, tensor, ops(arena.device), allocation, item.offset,
+                      buffer, transposed);
+      loaded += tensor.size_bytes;
+      if (trace && loaded >= next_report) {
+        const auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        std::fprintf(stderr, "NemoChonk residency: %llu/%llu MiB %.1f MiB/s\n",
+                     static_cast<unsigned long long>(loaded >> 20),
+                     static_cast<unsigned long long>(total >> 20),
+                     seconds > 0 ? loaded / 1048576.0 / seconds : 0.0);
+        std::fflush(stderr);
+        next_report += 2ull << 30;
+      }
+      continue;
+    }
     for (std::uint64_t offset = 0; offset < tensor.size_bytes;) {
       const auto size = std::min<std::uint64_t>(buffer.size(), tensor.size_bytes - offset);
       const auto chunk = std::span(buffer).first(size);

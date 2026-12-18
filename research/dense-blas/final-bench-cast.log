@@ -1,0 +1,5 @@
+MODE cast
+CAST B=1024 K=3072 n=3145728 cast=0.0516 ms quant_round=0.1078 ms quant+cast=0.1594 ms fused_quant_cast=0.0899 ms
+CAST B=1024 K=12288 n=12582912 cast=0.3659 ms quant_round=0.5293 ms quant+cast=0.8953 ms fused_quant_cast=0.5019 ms
+CAST B=1024 K=768 n=786432 cast=0.0397 ms quant_round=0.0365 ms quant+cast=0.0762 ms fused_quant_cast=0.0219 ms
+CAST B=4 K=3072 n=12288 cast=0.0022 ms quant_round=0.0024 ms quant+cast=0.0046 ms fused_quant_cast=0.0025 ms

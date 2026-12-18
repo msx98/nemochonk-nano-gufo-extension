@@ -11,8 +11,27 @@ enum class Op : int {
   kQuantRound, kCacheWrite, kIndexScore, kAttentionScore, kSoftmax,
   kAttentionValue, kScale, kGemm, kPrepackMxfp8, kCastBf16,
   kGemmScalar, kGemvScalar, kConvBatch, kGdpChunk, kGatedRmsBatch,
-  kIndexScoreBatch, kTopKBatch, kAttentionBatch, kReadNorm, kArgmax, kRouteScalar
+  kIndexScoreBatch, kTopKBatch, kAttentionBatch, kReadNorm, kArgmax, kRouteScalar,
+  kGemvTn, kGemmTn, kPrepackMxfp8Tn, kQuantCastBf16
 };
+inline int GemvTransposedSplits(std::int64_t rows) {
+  if (rows <= 0) return 1;
+  if (rows >= 16384 && (rows & 7) == 0) {
+    const std::int64_t col_blocks = (rows / 8 + 127) / 128;
+    int splits = 1;
+    while (col_blocks * splits < 128 && splits < 16) splits *= 2;
+    return splits;
+  }
+  const std::int64_t col_blocks = (rows + 127) / 128;
+  int splits = 1;
+  while (col_blocks * splits < 256 && splits < 32) splits *= 2;
+  return splits;
+}
+inline std::size_t GemvTransposedWorkspaceBytes(std::int64_t rows) {
+  const int splits = GemvTransposedSplits(rows);
+  if (splits <= 1) return 0;
+  return std::size_t(rows) * std::size_t(splits) * sizeof(float);
+}
 // Upper bound on the number of per-block partials (value and ID each).
 inline constexpr int kArgmaxMaxBlocks = 512;
 struct Call {

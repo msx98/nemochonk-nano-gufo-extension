@@ -141,6 +141,7 @@ class Gpu {
   }
   const DeviceAllocator& allocator() const { return allocator_; }
   const char* DenseBackendName() const { return dense_backend_(); }
+  bool DenseWeightTransposed() const { return dense_transposed_(); }
   void ProfileBegin() const { if(!profile_enabled_) return; Check(profile_begin_(ordinal_)); }
   void ProfileMark(int category) const {
     if(!profile_enabled_) return;
@@ -185,6 +186,7 @@ class Gpu {
   gpu::Sort sort_ = Symbol<gpu::Sort>("nc_sort");
   gpu::Error error_ = Symbol<gpu::Error>("nc_error");
   gpu::BackendName dense_backend_ = Symbol<gpu::BackendName>("nc_dense_backend");
+  int (*dense_transposed_)() = Symbol<int(*)()>("nc_dense_transposed_weights");
   gpu::ProfileBegin profile_begin_ = Symbol<gpu::ProfileBegin>("nc_profile_begin");
   gpu::ProfileMark profile_mark_ = Symbol<gpu::ProfileMark>("nc_profile_mark");
   gpu::ProfileReport profile_report_ = Symbol<gpu::ProfileReport>("nc_profile_report");
@@ -208,7 +210,7 @@ struct Scratch {
   Buffer residual, x, shortcut, quant, xbf16, q, k, v, gate, decay, beta, mix,
     update, hidden, latent, route_logits, route_ids, route_weights,
     expert_result, routed, ik, iq, iw, scores, sorted, ids, sorted_ids,
-    scores_batch, selected_ids, attn_scores, sort_work, logits, grouped_ws;
+    scores_batch, selected_ids, attn_scores, sort_work, logits, grouped_ws, gemv_ws;
   std::size_t score_stride{};
   Scratch(const Gpu& g,const Config& c,std::size_t context,std::size_t B,
           bool sparse,bool output,bool allocate=true) {
@@ -252,6 +254,15 @@ struct Scratch {
       attn_scores=floatbuf(c.heads*c.topk);
       if(context>c.topk) sort_work=alloc(std::max<std::size_t>(1,g.SortBytes(context)));
     }
+    std::size_t gemv_ws_bytes=0;
+    if(g.DenseWeightTransposed())
+      for(const std::size_t rows:{c.dim,c.dense_dim,c.expert_dim,c.latent,
+          c.heads*c.head_dim,c.kv_heads*c.head_dim,c.gdp_qk_heads*c.gdp_qk_dim,
+          c.gdp_v_heads*c.gdp_v_dim,c.index_heads*c.index_dim,c.index_heads,
+          c.experts,c.vocab})
+        gemv_ws_bytes=std::max(gemv_ws_bytes,
+            gpu::GemvTransposedWorkspaceBytes(std::int64_t(rows)));
+    gemv_ws=alloc(std::max<std::size_t>(4,gemv_ws_bytes));
     if(output) logits=floatbuf(kMaxBatchTokens*c.vocab);
     if(g.HasGroupedMoe()&&c.experts>0&&c.latent%32==0&&c.expert_dim%32==0) {
       const auto layout=gpu::ComputeGroupedMoeLayout(int(B),int(c.active_experts),
@@ -264,7 +275,7 @@ struct Scratch {
     for(auto* b:{&residual,&x,&shortcut,&quant,&xbf16,&q,&k,&v,&gate,&decay,&beta,&mix,
         &update,&hidden,&latent,&route_logits,&route_ids,&route_weights,&expert_result,
         &routed,&ik,&iq,&iw,&scores,&sorted,&ids,&sorted_ids,&scores_batch,&selected_ids,
-        &attn_scores,&sort_work,&logits,&grouped_ws})
+        &attn_scores,&sort_work,&logits,&grouped_ws,&gemv_ws})
       total+=b->size;
     return total;
   }
@@ -325,7 +336,8 @@ struct ForwardModel::Impl {
     std::fflush(stderr);
     static const DeviceAllocator empty{};
     weights=std::make_unique<ResidentWeights>(checkpoint,plan,
-        gpu[0]?gpu[0]->allocator():empty,gpu[1]?gpu[1]->allocator():empty);
+        gpu[0]?gpu[0]->allocator():empty,gpu[1]?gpu[1]->allocator():empty,
+        32u<<20,options.mxfp8_rounding);
     if (trace) {
       std::fprintf(stderr, "NemoChonk forward: resident weights ready\n");
       std::fflush(stderr);
@@ -345,7 +357,10 @@ struct ForwardModel::Impl {
         Require(scales->device==weight->device&&scales->type==Dtype::kF32&&
                 scales->shape.size()==2&&scales->shape[0]==weight->shape[0]&&
                 scales->shape[1]==weight->shape[1]/32,"invalid scale: "+sname);
-        GpuFor(weight->device).Run(Op::kPrepackMxfp8,{weight->ptr,scales->ptr},
+        const bool tn=options.mxfp8_rounding&&GpuFor(weight->device).DenseWeightTransposed()&&
+            DenseGemmWeightName(name);
+        GpuFor(weight->device).Run(tn?Op::kPrepackMxfp8Tn:Op::kPrepackMxfp8,
+            {weight->ptr,scales->ptr},
             {std::int64_t(weight->shape[0]),std::int64_t(weight->shape[1])});
         ++prepacked;
       }
@@ -421,7 +436,17 @@ struct ForwardModel::Impl {
               scales->shape[1]==t.shape[1]/32,"invalid scale: "+matrix);
       Quant(GpuFor(d),x,s.quant.ptr(),t.shape[1]); x=s.quant.ptr();
     }
-    GpuFor(d).Run(Op::kGemv,{t.ptr,x,out,nullptr},{std::int64_t(t.shape[0]),std::int64_t(t.shape[1])});
+    const bool tn=options.mxfp8_rounding&&DenseGemmWeightName(matrix+".weight")&&
+        GpuFor(d).DenseWeightTransposed();
+    if(tn) {
+      Require(gpu::GemvTransposedWorkspaceBytes(std::int64_t(t.shape[0]))<=s.gemv_ws.size,
+          "gemv workspace overflow");
+      GpuFor(d).Run(Op::kGemvTn,{t.ptr,x,out,s.gemv_ws.ptr()},
+          {std::int64_t(t.shape[0]),std::int64_t(t.shape[1])});
+    } else {
+      GpuFor(d).Run(Op::kGemv,{t.ptr,x,out,nullptr},
+          {std::int64_t(t.shape[0]),std::int64_t(t.shape[1])});
+    }
   }
   void Gemm(Device d,Scratch& s,const std::string& matrix,void* x,void* out,
             std::size_t batch) const {
@@ -429,16 +454,20 @@ struct ForwardModel::Impl {
     Require(t.device==d&&t.type==Dtype::kBF16&&t.shape.size()==2,"invalid matrix: "+matrix);
     const auto cols=t.shape[1];
     const auto* scales=weights->Find(matrix+".qscale_weight");
+    Require(batch*cols<=s.xbf16.size/2,"batch bf16 scratch overflow");
     if(scales&&options.mxfp8_rounding) {
       Require(scales->device==d&&scales->type==Dtype::kF32&&
               cols%32==0&&scales->shape.size()==2&&scales->shape[0]==t.shape[0]&&
               scales->shape[1]==cols/32,"invalid scale: "+matrix);
-      Require(batch*cols<=s.quant.size/sizeof(float),"batch quant scratch overflow");
-      Quant(GpuFor(d),x,s.quant.ptr(),batch*cols);x=s.quant.ptr();
+      GpuFor(d).Run(Op::kQuantCastBf16,{x,s.xbf16.ptr()},
+          {std::int64_t(batch*cols)});
+    } else {
+      GpuFor(d).Run(Op::kCastBf16,{x,s.xbf16.ptr()},{std::int64_t(batch*cols)});
     }
-    Require(batch*cols<=s.xbf16.size/2,"batch bf16 scratch overflow");
-    GpuFor(d).Run(Op::kCastBf16,{x,s.xbf16.ptr()},{std::int64_t(batch*cols)});
-    GpuFor(d).Run(Op::kGemm,{t.ptr,s.xbf16.ptr(),out,nullptr},
+    const bool tn=options.mxfp8_rounding&&DenseGemmWeightName(matrix+".weight")&&
+        GpuFor(d).DenseWeightTransposed();
+    GpuFor(d).Run(tn?Op::kGemmTn:Op::kGemm,
+        {t.ptr,s.xbf16.ptr(),out,nullptr},
         {std::int64_t(t.shape[0]),std::int64_t(cols),std::int64_t(batch)});
   }
   void Norm(Device d,void* x,void* y,std::size_t width,const std::string& p,

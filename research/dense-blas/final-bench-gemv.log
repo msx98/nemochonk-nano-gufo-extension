@@ -1,0 +1,20 @@
+MODE gemv
+GEMV N=3072 K=3072 row=0.0259 tr=0.5357 trvec=0.3284 scalar=0.1477(err=4.196e-05) split16=0.0325(err=1.144e-05) scalar/row=5.704 split/row=1.253 COLD row=0.2145 split=0.2008 ratio=0.936
+GEMV N=9216 K=3072 row=0.2652 tr=1.1315 trvec=0.7440 scalar=0.3399(err=4.959e-05) split4=0.3092(err=1.526e-05) scalar/row=1.282 split/row=1.166 COLD row=0.4463 split=0.5101 ratio=1.143
+GEMV N=4608 K=3072 row=0.0369 tr=0.7766 trvec=0.5439 scalar=0.2558(err=4.196e-05) split8=0.0860(err=1.526e-05) scalar/row=6.940 split/row=2.334 COLD row=0.3010 split=0.3035 ratio=1.008
+GEMV N=1536 K=3072 row=0.0164 tr=0.4927 trvec=0.3111 scalar=0.1404(err=3.815e-05) split32=0.0213(err=1.526e-05) scalar/row=8.570 split/row=1.301 COLD row=0.1206 split=0.1062 ratio=0.881
+GEMV N=3072 K=1536 row=0.0130 tr=0.2559 trvec=0.1595 scalar=0.0758(err=2.67e-05) split16=0.0192(err=1.144e-05) scalar/row=5.852 split/row=1.485 COLD row=0.1064 split=0.1046 ratio=0.983
+GEMV N=72 K=3072 row=0.0039 tr=0.2977 trvec=0.2129 scalar=0.0925(err=2.67e-05) split32=0.0110(err=1.526e-05) scalar/row=23.742 split/row=2.825 COLD row=0.0130 split=0.0210 ratio=1.618
+GEMV N=24 K=3072 row=0.0039 tr=0.1829 trvec=0.1866 scalar=0.0898(err=3.052e-05) split32=0.0108(err=7.629e-06) scalar/row=23.270 split/row=2.807 COLD row=0.0133 split=0.0233 ratio=1.754
+GEMV N=4 K=3072 row=0.0039 tr=0.1245 trvec=0.0000 scalar=0.0499(err=2.67e-05) split32=0.0077(err=7.629e-06) scalar/row=12.860 split/row=1.975 COLD row=0.0108 split=0.0156 ratio=1.441
+GEMV N=256 K=3072 row=0.0042 tr=0.3076 trvec=0.2173 scalar=0.0936(err=3.815e-05) split32=0.0113(err=1.526e-05) scalar/row=22.098 split/row=2.658 COLD row=0.0266 split=0.0285 ratio=1.073
+GEMV N=4096 K=3072 row=0.0334 tr=0.7908 trvec=0.4796 scalar=0.2193(err=4.578e-05) split8=0.0535(err=1.144e-05) scalar/row=6.559 split/row=1.599 COLD row=0.2730 split=0.2483 ratio=0.910
+GEMV N=3072 K=4096 row=0.0348 tr=0.9079 trvec=0.6234 scalar=0.2782(err=5.341e-05) split16=0.0617(err=1.526e-05) scalar/row=7.984 split/row=1.770 COLD row=0.3817 split=0.2609 ratio=0.684
+GEMV N=512 K=3072 row=0.0073 tr=0.4721 trvec=0.3074 scalar=0.1398(err=4.196e-05) split32=0.0131(err=1.526e-05) scalar/row=19.031 split/row=1.789 COLD row=0.0455 split=0.0435 ratio=0.955
+GEMV N=128 K=3072 row=0.0041 tr=0.3034 trvec=0.2136 scalar=0.0920(err=2.289e-05) split32=0.0111(err=1.526e-05) scalar/row=22.650 split/row=2.734 COLD row=0.0168 split=0.0264 ratio=1.571
+GEMV N=768 K=3072 row=0.0100 tr=0.4794 trvec=0.3053 scalar=0.1382(err=3.433e-05) split32=0.0135(err=1.526e-05) scalar/row=13.780 split/row=1.349 COLD row=0.0643 split=0.0597 ratio=0.928
+GEMV N=3072 K=768 row=0.0076 tr=0.1286 trvec=0.0836 scalar=0.0362(err=1.144e-05) split16=0.0127(err=7.629e-06) scalar/row=4.740 split/row=1.657 COLD row=0.0576 split=0.0561 ratio=0.974
+GEMV N=12288 K=3072 row=0.3436 tr=1.3062 trvec=0.7267 scalar=0.3689(err=4.578e-05) split4=0.3625(err=1.526e-05) scalar/row=1.074 split/row=1.055 COLD row=0.5272 split=0.5295 ratio=1.005
+GEMV N=3072 K=12288 row=0.4720 tr=4.1908 trvec=3.0594 scalar=1.4393(err=0.000145) split16=0.3648(err=3.052e-05) scalar/row=3.049 split/row=0.773 COLD row=0.7646 split=0.5455 ratio=0.713
+GEMV N=3072 K=6144 row=0.1635 tr=1.9963 trvec=1.4037 scalar=0.6823(err=9.155e-05) split16=0.1375(err=2.289e-05) scalar/row=4.172 split/row=0.841 COLD row=0.5400 split=0.3705 ratio=0.686
+ VECSPLIT splits=1 ms=7.0412 err=0.0001984GEMV N=262144 K=3072 row=6.9544 tr=11.2889 trvec=6.8944 scalar=7.4932(err=5.341e-05) split1=0.0000(err=0) scalar/row=1.077 split/row=0.000 COLD row=6.9961 split=7.6107 ratio=1.088

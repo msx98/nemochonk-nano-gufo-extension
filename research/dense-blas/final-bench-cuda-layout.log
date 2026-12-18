@@ -1,0 +1,14 @@
+CUDA GEMM N=3072 K=3072 B=4 opT=0.0185 ms opN=0.5102 ms ratio=0.036 max_abs=0
+CUDA GEMM N=3072 K=3072 B=1024 opT=0.1423 ms opN=0.1512 ms ratio=0.942 max_abs=0
+CUDA GEMM N=9216 K=3072 B=4 opT=0.0946 ms opN=0.0960 ms ratio=0.985 max_abs=0
+CUDA GEMM N=9216 K=3072 B=1024 opT=0.4241 ms opN=0.3994 ms ratio=1.062 max_abs=0
+CUDA GEMM N=4096 K=3072 B=4 opT=0.0175 ms opN=0.0230 ms ratio=0.761 max_abs=0
+CUDA GEMM N=4096 K=3072 B=1024 opT=0.1748 ms opN=0.1700 ms ratio=1.028 max_abs=0
+CUDA GEMM N=3072 K=4096 B=4 opT=0.0210 ms opN=0.0289 ms ratio=0.727 max_abs=0
+CUDA GEMM N=3072 K=4096 B=1024 opT=0.1932 ms opN=0.1973 ms ratio=0.979 max_abs=0.007202
+CUDA GEMM N=12288 K=3072 B=4 opT=0.1258 ms opN=2.1156 ms ratio=0.059 max_abs=0
+CUDA GEMM N=12288 K=3072 B=1024 opT=0.5056 ms opN=0.5018 ms ratio=1.008 max_abs=0
+CUDA GEMM N=3072 K=12288 B=4 opT=0.1244 ms opN=0.1230 ms ratio=1.011 max_abs=0
+CUDA GEMM N=3072 K=12288 B=1024 opT=0.5171 ms opN=0.4781 ms ratio=1.081 max_abs=0.1006
+CUDA GEMM N=3072 K=6144 B=4 opT=0.0297 ms opN=0.0427 ms ratio=0.695 max_abs=0
+CUDA GEMM N=3072 K=6144 B=1024 opT=0.2953 ms opN=4.9101 ms ratio=0.060 max_abs=0.02063

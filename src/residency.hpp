@@ -57,13 +57,15 @@ struct DeviceTensor {
   gufo::safetensors::Dtype type{};
   std::vector<std::uint64_t> shape;
 };
+bool DenseGemmWeightName(std::string_view name);
 class ResidentWeights {
  public:
   // Transactional: all device arenas are allocated before any upload and
   // nothing becomes available to inference until every upload succeeds.
   ResidentWeights(const Checkpoint& checkpoint, const PlacementPlan& plan,
                   const DeviceAllocator& rocm, const DeviceAllocator& cuda,
-                  std::size_t staging_bytes = 32u << 20);
+                  std::size_t staging_bytes = 32u << 20,
+                  bool transpose_rocm_dense = false);
   ResidentWeights(const ResidentWeights&) = delete;
   ResidentWeights& operator=(const ResidentWeights&) = delete;
   const DeviceTensor& At(std::string_view name) const;

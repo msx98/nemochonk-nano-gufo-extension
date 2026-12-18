@@ -107,6 +107,7 @@ class Gpu {
                 static_cast<const int*>(ids.ptr()), static_cast<int*>(result.ptr())));
   }
   const DeviceAllocator& allocator() const { return allocator_; }
+  bool DenseWeightTransposed() const { return dense_transposed_() != 0; }
  private:
   template <class T> T Symbol(const char* name) {
     return reinterpret_cast<T>(library_.Symbol(name));
@@ -124,6 +125,7 @@ class Gpu {
   gpu::SortBytes sort_bytes_ = Symbol<gpu::SortBytes>("nc_sort_bytes");
   gpu::Sort sort_ = Symbol<gpu::Sort>("nc_sort");
   gpu::Error error_ = Symbol<gpu::Error>("nc_error");
+  int (*dense_transposed_)() = Symbol<int(*)()>("nc_dense_transposed_weights");
 };
 }  // namespace
 
@@ -281,7 +283,7 @@ struct MtpSession::Impl {
       sorted_ids, attn_scores, sort_work;
   Buffer logits, lm_input, embed_remote, argmax_scores, argmax_ids, argmax_token;
   Buffer b_embed, b_hnorm, b_concat, b_residual, b_x, b_k, b_v,
-      b_ik, b_quant, b_xbf16, batch_embed_remote;
+      b_ik, b_quant, b_xbf16, batch_embed_remote, gemv_ws, lm_gemv_ws;
   std::size_t batch_cap{};
   std::vector<float> embed_host, hidden_host, logits_host, batch_embed_host;
 
@@ -339,6 +341,24 @@ struct MtpSession::Impl {
       logits = lg.Alloc(model.lm_rows * sizeof(float));
       lm_input = lg.Alloc(dim * sizeof(float));
     }
+    std::size_t gemv_ws_bytes = 0;
+    const bool tn_enabled = model.options.mxfp8_rounding &&
+        model.options.dense_weights_prepacked && g.DenseWeightTransposed();
+    if (tn_enabled)
+      for (const std::size_t rows : {c.dim, c.expert_dim, c.latent, c.experts,
+          c.heads * c.head_dim, c.kv_heads * c.head_dim,
+          c.index_heads * c.index_dim, c.index_dim, c.index_heads})
+        gemv_ws_bytes = std::max(gemv_ws_bytes,
+            gpu::GemvTransposedWorkspaceBytes(std::int64_t(rows)));
+    gemv_ws = g.Alloc(std::max<std::size_t>(4, gemv_ws_bytes));
+    {
+      auto& lg = model.GpuFor(model.lm_device);
+      const bool lm_tn = model.options.mxfp8_rounding &&
+          model.options.dense_weights_prepacked && lg.DenseWeightTransposed();
+      const auto lm_bytes = lm_tn ? gpu::GemvTransposedWorkspaceBytes(
+          std::int64_t(model.lm_rows)) : 0;
+      lm_gemv_ws = lg.Alloc(std::max<std::size_t>(4, lm_bytes));
+    }
     {
       auto& lg = model.GpuFor(model.lm_device);
       argmax_scores = lg.Alloc(gpu::kArgmaxMaxBlocks*sizeof(float));
@@ -372,8 +392,19 @@ struct MtpSession::Impl {
       input = quant.ptr();
       scale_ptr = model.options.dense_weights_prepacked ? nullptr : scales->ptr;
     }
-    g.Run(Op::kGemv, {t.ptr, input, output, scale_ptr},
-          {std::int64_t(t.shape[0]), std::int64_t(t.shape[1])});
+    const bool tn = model.options.mxfp8_rounding &&
+        model.options.dense_weights_prepacked &&
+        DenseGemmWeightName(matrix + ".weight") && g.DenseWeightTransposed();
+    if (tn) {
+      Require(gpu::GemvTransposedWorkspaceBytes(std::int64_t(t.shape[0])) <=
+                  gemv_ws.size,
+              "MTP gemv workspace overflow");
+      g.Run(Op::kGemvTn, {t.ptr, input, output, gemv_ws.ptr()},
+            {std::int64_t(t.shape[0]), std::int64_t(t.shape[1])});
+    } else {
+      g.Run(Op::kGemv, {t.ptr, input, output, scale_ptr},
+            {std::int64_t(t.shape[0]), std::int64_t(t.shape[1])});
+    }
   }
   void Norm(void* input, void* output, const std::string& prefix,
             std::size_t width, bool layer_norm = false, float eps = 0.f) {
@@ -429,6 +460,8 @@ struct MtpSession::Impl {
     const auto rows = t.shape[0];
     const auto cols = t.shape[1];
     const auto* scales = model.resident->Find(matrix + ".qscale_weight");
+    Require(batch * cols <= b_xbf16.size / sizeof(std::uint16_t),
+            "MTP batch bf16 scratch overflow");
     if (scales != nullptr && model.options.mxfp8_rounding) {
       Require(scales->device == model.mtp_device &&
                   scales->type == Dtype::kF32 && cols % 32 == 0 &&
@@ -437,24 +470,25 @@ struct MtpSession::Impl {
               "invalid MTP scale: " + matrix);
       Require(batch * cols <= b_quant.size / sizeof(float),
               "MTP batch quant scratch overflow");
-      Quant(input, b_quant.ptr(), batch * cols);
       if (!model.options.dense_weights_prepacked) {
+        Quant(input, b_quant.ptr(), batch * cols);
         g.Run(Op::kGemm,
               {t.ptr, b_quant.ptr(), output, scales->ptr},
               {std::int64_t(rows), std::int64_t(cols), std::int64_t(batch)});
         return;
       }
-      input = b_quant.ptr();
-    }
-    {
-      Require(batch * cols <= b_xbf16.size / sizeof(std::uint16_t),
-              "MTP batch bf16 scratch overflow");
+      g.Run(Op::kQuantCastBf16, {input, b_xbf16.ptr()},
+            {std::int64_t(batch * cols)});
+    } else {
       g.Run(Op::kCastBf16, {input, b_xbf16.ptr()},
             {std::int64_t(batch * cols)});
-      g.Run(Op::kGemm, {t.ptr, b_xbf16.ptr(), output, nullptr},
-            {std::int64_t(rows), std::int64_t(cols),
-             std::int64_t(batch)});
     }
+    const bool tn = model.options.mxfp8_rounding &&
+        model.options.dense_weights_prepacked &&
+        DenseGemmWeightName(matrix + ".weight") && g.DenseWeightTransposed();
+    g.Run(tn ? Op::kGemmTn : Op::kGemm,
+          {t.ptr, b_xbf16.ptr(), output, nullptr},
+          {std::int64_t(rows), std::int64_t(cols), std::int64_t(batch)});
   }
   void SparseMqa(std::size_t position, bool cache_only = false) {
     auto& g = model.GpuFor(model.mtp_device);
@@ -646,19 +680,36 @@ struct MtpSession::Impl {
     MtpStepResult result;
     if (compute_token) {
       if (model.lm_device == model.mtp_device) {
-        g.Run(Op::kGemv,
-              {model.shared.lm_head->ptr, final_hidden.ptr(), logits.ptr(),
-               nullptr},
-              {std::int64_t(model.lm_rows), std::int64_t(c.dim)});
+        const bool tn = model.options.mxfp8_rounding &&
+            model.options.dense_weights_prepacked && g.DenseWeightTransposed();
+        if (tn)
+          g.Run(Op::kGemvTn,
+                {model.shared.lm_head->ptr, final_hidden.ptr(), logits.ptr(),
+                 lm_gemv_ws.ptr()},
+                {std::int64_t(model.lm_rows), std::int64_t(c.dim)});
+        else
+          g.Run(Op::kGemv,
+                {model.shared.lm_head->ptr, final_hidden.ptr(), logits.ptr(),
+                 nullptr},
+                {std::int64_t(model.lm_rows), std::int64_t(c.dim)});
       } else {
         g.Download(final_hidden, MutableBytes(hidden_host.data(),
                                               hidden_host.size() * sizeof(float)));
         auto& lg = model.GpuFor(model.lm_device);
         lg.Upload(lm_input, Bytes(hidden_host.data(),
                                   hidden_host.size() * sizeof(float)));
-        lg.Run(Op::kGemv,
-               {model.shared.lm_head->ptr, lm_input.ptr(), logits.ptr(), nullptr},
-               {std::int64_t(model.lm_rows), std::int64_t(c.dim)});
+        const bool tn = model.options.mxfp8_rounding &&
+            model.options.dense_weights_prepacked && lg.DenseWeightTransposed();
+        if (tn)
+          lg.Run(Op::kGemvTn,
+                 {model.shared.lm_head->ptr, lm_input.ptr(), logits.ptr(),
+                  lm_gemv_ws.ptr()},
+                 {std::int64_t(model.lm_rows), std::int64_t(c.dim)});
+        else
+          lg.Run(Op::kGemv,
+                 {model.shared.lm_head->ptr, lm_input.ptr(), logits.ptr(),
+                  nullptr},
+                 {std::int64_t(model.lm_rows), std::int64_t(c.dim)});
       }
       const auto& lg = model.GpuFor(model.lm_device);
       std::uint32_t best_id = 0;
