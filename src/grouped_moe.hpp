@@ -6,8 +6,8 @@
 
 namespace nemochonk::gpu {
 
-constexpr int kGroupedMoeTileM = 16;
-constexpr int kGroupedMoeTileN = 64;
+constexpr int kGroupedMoeTileM = 64;
+constexpr int kGroupedMoeTileN = 128;
 constexpr std::size_t kGroupedMoeAlign = 256;
 
 struct GroupedMoeCall {

@@ -11,8 +11,10 @@ enum class Op : int {
   kQuantRound, kCacheWrite, kIndexScore, kAttentionScore, kSoftmax,
   kAttentionValue, kScale, kGemm, kPrepackMxfp8, kCastBf16,
   kGemmScalar, kGemvScalar, kConvBatch, kGdpChunk, kGatedRmsBatch,
-  kIndexScoreBatch, kTopKBatch, kAttentionBatch
+  kIndexScoreBatch, kTopKBatch, kAttentionBatch, kReadNorm, kArgmax, kRouteScalar
 };
+// Upper bound on the number of per-block partials (value and ID each).
+inline constexpr int kArgmaxMaxBlocks = 512;
 struct Call {
   void* p[12]{};
   std::int64_t n[8]{};
@@ -34,4 +36,7 @@ using Sort = int (*)(int, int, void*, std::size_t, const float*, float*,
                     const int*, int*);
 using Error = const char* (*)(int);
 using BackendName = const char* (*)();
+using ProfileBegin = int (*)(int);
+using ProfileMark = int (*)(int, int);
+using ProfileReport = int (*)(int, double*);
 }  // namespace nemochonk::gpu

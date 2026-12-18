@@ -37,6 +37,7 @@ inline const char* RuntimeErrorString(RuntimeError status) { return hipGetErrorS
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -227,12 +228,17 @@ void TestWide() {
 }
 
 void TestRoute() {
-  constexpr int B = 4, E = 64, A = 10;
+  constexpr int B = 4, E = 512, A = 10;
   std::mt19937 rng(7);
   std::uniform_real_distribution<float> dist(-1.f, 1.f);
   std::vector<float> logits(B * E), bias(E);
   for (auto& value : logits) value = dist(rng);
   for (auto& value : bias) value = dist(rng);
+  // The first 20 experts tie above the rest on row 0; the other
+  // rows exercise random logits and nonuniform expert bias.
+  std::fill_n(bias.begin(),20,1.f);
+  std::fill_n(logits.begin(),E,-20.f);
+  std::fill_n(logits.begin(),20,1.f);
   DeviceBuffer dl(logits.size() * 4), db(E * 4), dids(B * A * 4), dweights(B * A * 4);
   dl.Upload(logits.data(), logits.size() * 4);
   db.Upload(bias.data(), bias.size() * 4);
@@ -244,7 +250,7 @@ void TestRoute() {
   for (int t = 0; t < B; ++t) {
     DeviceBuffer sl(E * 4), sid(A * 4), sw(A * 4);
     sl.Upload(&logits[std::size_t(t) * E], E * 4);
-    Run(Op::kRoute, {sl.ptr, db.ptr, sid.ptr, sw.ptr}, {E, A, 1}, {2.f});
+    Run(Op::kRouteScalar, {sl.ptr, db.ptr, sid.ptr, sw.ptr}, {E, A, 1}, {2.f});
     sid.Download(expected_ids.data(), A * 4);
     sw.Download(expected_weights.data(), A * 4);
     for (int k = 0; k < A; ++k) {
@@ -253,6 +259,27 @@ void TestRoute() {
     }
   }
   std::cout << "PASS route batch exact\n";
+}
+
+void TestArgmax() {
+  constexpr int N=262144;
+  std::vector<float> logits(N,-std::numeric_limits<float>::infinity());
+  DeviceBuffer dl(N*4), ds(nemochonk::gpu::kArgmaxMaxBlocks*4),
+               di(nemochonk::gpu::kArgmaxMaxBlocks*4), dr(4);
+  auto test=[&](std::uint32_t expected) {
+    dl.Upload(logits.data(),logits.size()*4);
+    Run(Op::kArgmax,{dl.ptr,ds.ptr,di.ptr,dr.ptr},{N});
+    std::uint32_t actual{};
+    dr.Download(&actual,4);
+    if(actual!=expected)throw std::runtime_error("argmax mismatch");
+  };
+  test(0);
+  logits[0]=std::numeric_limits<float>::quiet_NaN();
+  logits[937]=2.f;logits[N-2]=2.f;
+  test(937);
+  logits[N-1]=3.f;
+  test(N-1);
+  std::cout<<"PASS argmax full-vocab, ties, NaN, infinity\n";
 }
 
 void TestNorm() {
@@ -321,6 +348,7 @@ int main() {
     TestGemm(4, 12288, 8, true);
     TestWide();
     TestRoute();
+    TestArgmax();
     TestNorm();
     TestQuant();
     CheckHip(RuntimeSynchronize(), "device synchronize");

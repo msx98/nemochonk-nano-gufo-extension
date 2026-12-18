@@ -25,8 +25,10 @@ namespace radix = cub;
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <array>
 #include <cstdio>
 #include <mutex>
+#include <vector>
 using nemochonk::gpu::Call;
 using nemochonk::gpu::ExpertPtrs;
 using nemochonk::gpu::Op;
@@ -48,11 +50,16 @@ __device__ uint16_t bf16_bits(float x) {
   u += 0x7fffu + lsb;
   return uint16_t(u >> 16);
 }
-__device__ float e4m3(uint8_t x) {
-  const int e = (x >> 3) & 15, m = x & 7;
-  if (e == 15 && m == 7) return nanf("");
-  float v = e == 0 ? ldexpf(float(m), -9) : ldexpf(1.f + float(m) / 8.f, e - 7);
-  return (x & 128) ? -v : v;
+__device__ __forceinline__ float e4m3(uint8_t x) {
+  const std::uint32_t sign = std::uint32_t(x & 128u) << 24;
+  const std::uint32_t e = (x >> 3) & 15u, m = x & 7u;
+  if (e == 0) {
+    if (m == 0) return __uint_as_float(sign);
+    const float v = float(m) * 0.001953125f;
+    return sign ? -v : v;
+  }
+  if (e == 15 && m == 7) return __uint_as_float(sign | 0x7fc00000u);
+  return __uint_as_float(sign | ((e + 120u) << 23) | (m << 20));
 }
 __device__ uint8_t pack_e4m3(float v) {
   const unsigned sign = signbit(v) ? 128 : 0;
@@ -117,14 +124,56 @@ __global__ void wide_read(Call a) {
   P<float>(a,2)[i]=x;
 }
 __global__ void wide_write(Call a) {
-  int i=blockIdx.x*blockDim.x+threadIdx.x;
   const int width=a.n[0], streams=a.n[1], batch=a.n[2]>0?a.n[2]:1;
+  if((width&3)==0) {
+    const int b=blockIdx.z,s=blockIdx.y;
+    const int col=int(blockIdx.x*blockDim.x+threadIdx.x)*4;
+    if(b>=batch||s>=streams||col>=width)return;
+    const float w=2.f*sigmoid(bf16(P<uint16_t>(a,2)[s]));
+    const float r=1.f-a.f[0]*sigmoid(-bf16(P<uint16_t>(a,3)[s]));
+    auto* out=reinterpret_cast<float4*>(P<float>(a,0)+((size_t(b)*streams+s)*width+col));
+    const auto* upd=reinterpret_cast<const float4*>(P<float>(a,1)+size_t(b)*width+col);
+    const float4 o=*out,u=*upd;
+    *out=float4{r*o.x+w*u.x,r*o.y+w*u.y,r*o.z+w*u.z,r*o.w+w*u.w};
+    return;
+  }
+  int i=blockIdx.x*blockDim.x+threadIdx.x;
   if(i>=width*streams*batch)return;
   const int b=i/(width*streams), rem=i-b*width*streams;
   const int s=rem/width, col=rem-s*width;
   const float w=2.f*sigmoid(bf16(P<uint16_t>(a,2)[s]));
   const float r=1.f-a.f[0]*sigmoid(-bf16(P<uint16_t>(a,3)[s]));
   P<float>(a,0)[i]=r*P<float>(a,0)[i]+w*P<float>(a,1)[b*width+col];
+}
+__global__ void read_norm(Call a) {
+  const int width=a.n[0],streams=a.n[1],batch=a.n[2]>0?a.n[2]:1;
+  const int b=blockIdx.x;
+  if(b>=batch)return;
+  extern __shared__ float sx[];
+  const auto* res=P<float>(a,0);
+  const auto* reader=P<uint16_t>(a,1);
+  const auto* weight=P<uint16_t>(a,2);
+  auto* out=P<float>(a,3);
+  __shared__ float tmp[T];
+  float rw[8];
+  const bool fast=streams<=8;
+  if(fast)for(int s=0;s<streams;++s)rw[s]=sigmoid(bf16(reader[s]));
+  float ss=0.f;
+  for(int i=threadIdx.x;i<width;i+=T) {
+    float x=0.f;
+    if(fast) {
+      for(int s=0;s<streams;++s)
+        x=fmaf(res[(size_t(b)*streams+s)*width+i],rw[s],x);
+    } else {
+      for(int s=0;s<streams;++s)
+        x+=res[(size_t(b)*streams+s)*width+i]*sigmoid(bf16(reader[s]));
+    }
+    sx[i]=x;
+    ss=fmaf(x,x,ss);
+  }
+  const float inv=rsqrtf(sum(ss,tmp)/width+a.f[0]);
+  for(int i=threadIdx.x;i<width;i+=T)
+    out[size_t(b)*width+i]=sx[i]*inv*bf16(weight[i]);
 }
 __global__ void norm(Call a) {
   // kind 0: RMS with optional BF16 affine; kind 1: LayerNorm; kind 2: L2.
@@ -294,33 +343,23 @@ __global__ void conv_batch(Call a) {
   }
   for(int j=0;j<taps-1;++j) hist[j]=h[j];
 }
-__global__ void gdp(Call a) {
-  // State [heads,value_dim,key_dim]; row per block, one thread per key.
-  int h=blockIdx.y,v=blockIdx.x,d=threadIdx.x;
-  const int kd=a.n[0], vd=a.n[1], steps=a.n[2];
-  const auto* q=P<float>(a,0)+h*kd;
-  const auto* k=P<float>(a,1)+h*steps*kd;
-  const auto* value=P<float>(a,2)+h*steps*vd;
-  const auto* beta=P<float>(a,3)+h*steps;
-  auto* state=P<float>(a,6)+(size_t(h)*vd+v)*kd;
-  const auto z=P<float>(a,4)[h]+bf16(P<uint16_t>(a,8)[h]);
-  const auto log_decay=-expf(bf16(P<uint16_t>(a,7)[h]))*(z>20.f?z:log1pf(expf(z)));
-  const float keep=expf(log_decay);
-  float s=state[d]*keep;
-  __shared__ float tmp[T];
-  for(int j=0;j<steps;++j) {
-    const float key=k[j*kd+d];
-    const float prior=sum(s*key,tmp);
-    s=fmaf(sigmoid(beta[j])*(value[j*vd+v]-prior),key,s);
-  }
-  state[d]=s;
-  const float y=sum(q[d]*s,tmp)*rsqrtf(float(kd));
-  if(d==0)P<float>(a,5)[h*vd+v]=y;
+__device__ float warp_sum_all(float v) {
+#if defined(__HIPCC__)
+  constexpr unsigned long long shfl_mask = ~0ull;
+#else
+  constexpr unsigned shfl_mask = 0xffffffffu;
+#endif
+  for (int off = 16; off > 0; off >>= 1)
+    v += __shfl_down_sync(shfl_mask, v, off, 32);
+  return __shfl_sync(shfl_mask, v, 0, 32);
 }
 __global__ void gdp_chunk(Call a) {
-  const int h=blockIdx.y,v=blockIdx.x,d=threadIdx.x;
+  const int h=blockIdx.y;
   const int kd=a.n[0],vd=a.n[1],steps=a.n[2],heads=a.n[3],batch=a.n[4];
-  const bool active=d<kd;
+  const int tid=threadIdx.x;
+  const int warp=tid>>5,lane=tid&31;
+  const int v=blockIdx.x*4+warp;
+  if(v>=vd)return;
   const auto* q=P<float>(a,0);
   const auto* k=P<float>(a,1);
   const auto* value=P<float>(a,2);
@@ -330,25 +369,54 @@ __global__ void gdp_chunk(Call a) {
   auto* state=P<float>(a,6)+(size_t(h)*vd+v)*kd;
   const float log_a=-expf(bf16(P<uint16_t>(a,7)[h]));
   const float dt_bias=bf16(P<uint16_t>(a,8)[h]);
-  __shared__ float tmp[T];
-  float s=active?state[d]:0.f;
+  float s[4]={0.f,0.f,0.f,0.f};
+  #pragma unroll
+  for(int c=0;c<4;++c) {
+    const int d=lane+c*32;
+    if(d<kd) s[c]=state[d];
+  }
   for(int b=0;b<batch;++b) {
     const float z=decay[size_t(b)*heads+h]+dt_bias;
     const float keep=expf(log_a*(z>20.f?z:log1pf(expf(z))));
-    s*=keep;
+    #pragma unroll
+    for(int c=0;c<4;++c) s[c]*=keep;
     const size_t kb=(size_t(b)*heads+h)*steps*kd;
     const size_t vb=(size_t(b)*heads+h)*steps*vd;
     const size_t bb=size_t(b)*heads*steps+size_t(h)*steps;
     for(int j=0;j<steps;++j) {
-      const float key=active?k[kb+size_t(j)*kd+d]:0.f;
-      const float prior=sum(s*key,tmp);
-      if(active) s=fmaf(sigmoid(beta[bb+j])*(value[vb+size_t(j)*vd+v]-prior),key,s);
+      float key[4]={0.f,0.f,0.f,0.f};
+      #pragma unroll
+      for(int c=0;c<4;++c) {
+        const int d=lane+c*32;
+        if(d<kd) key[c]=k[kb+size_t(j)*kd+d];
+      }
+      float dot=0.f;
+      #pragma unroll
+      for(int c=0;c<4;++c) dot=fmaf(s[c],key[c],dot);
+      const float prior=warp_sum_all(dot);
+      const float bs=sigmoid(beta[bb+j]);
+      const float delta=bs*(value[vb+size_t(j)*vd+v]-prior);
+      #pragma unroll
+      for(int c=0;c<4;++c) {
+        const int d=lane+c*32;
+        if(d<kd) s[c]=fmaf(delta,key[c],s[c]);
+      }
     }
-    const float qv=active?q[(size_t(b)*heads+h)*kd+d]:0.f;
-    const float y=sum(qv*s,tmp)*rsqrtf(float(kd));
-    if(active&&d==0) mix[(size_t(b)*heads+h)*vd+v]=y;
+    float dq=0.f;
+    const size_t qb=(size_t(b)*heads+h)*kd;
+    #pragma unroll
+    for(int c=0;c<4;++c) {
+      const int d=lane+c*32;
+      if(d<kd) dq=fmaf(q[qb+d],s[c],dq);
+    }
+    const float y=warp_sum_all(dq)*rsqrtf(float(kd));
+    if(lane==0) mix[(size_t(b)*heads+h)*vd+v]=y;
   }
-  if(active) state[d]=s;
+  #pragma unroll
+  for(int c=0;c<4;++c) {
+    const int d=lane+c*32;
+    if(d<kd) state[d]=s[c];
+  }
 }
 __global__ void gated_rms(Call a) {
   const int width=a.n[0], h=blockIdx.x;
@@ -375,8 +443,7 @@ __global__ void gated_rms_batch(Call a) {
   const float inv=rsqrtf(sum(ss,tmp)/width+a.f[0]);
   for(int i=threadIdx.x;i<width;i+=T) x[i]*=inv*bf16(w[i]);
 }
-__global__ void route(Call a) {
-  if(threadIdx.x)return;
+__device__ void route_scalar_row(Call a) {
   const int experts=a.n[0], active=a.n[1], t=blockIdx.x;
   const auto* logits=P<float>(a,0)+size_t(t)*experts;
   auto* ids=P<int>(a,2)+size_t(t)*active;
@@ -396,24 +463,121 @@ __global__ void route(Call a) {
   }
   for(int k=0;k<active;++k)weights[k]*=a.f[0]/total;
 }
+__global__ void route_scalar(Call a) { route_scalar_row(a); }
+struct Best { float score; int id; };
+__device__ Best better(Best a, Best b) {
+  return b.score>a.score||(b.score==a.score&&b.id<a.id)?b:a;
+}
+__device__ Best warp_best(Best v) {
+  for(int off=16;off>0;off>>=1) {
+#if defined(__HIPCC__)
+    Best other{__shfl_down(v.score,off,32),__shfl_down(v.id,off,32)};
+#else
+    Best other{__shfl_down_sync(0xffffffffu,v.score,off,32),
+               __shfl_down_sync(0xffffffffu,v.id,off,32)};
+#endif
+    v=better(v,other);
+  }
+  return v;
+}
+__device__ Best block_best(Best v, Best* partial) {
+  const int tid=threadIdx.x,lane=tid&31,warp=tid/32;
+  v=warp_best(v);
+  if(lane==0)partial[warp]=v;
+  __syncthreads();
+  if(warp==0) {
+    v=lane<T/32?partial[lane]:Best{-INFINITY,0x7fffffff};
+    v=warp_best(v);
+    if(lane==0)partial[0]=v;
+  }
+  __syncthreads();
+  return partial[0];
+}
+__global__ void route_parallel(Call a) {
+  const int experts=a.n[0],active=a.n[1],row=blockIdx.x,tid=threadIdx.x;
+  if(experts>512) {if(tid==0)route_scalar_row(a);return;}
+  const auto* logits=P<float>(a,0)+size_t(row)*experts;
+  const auto* bias=P<float>(a,1);
+  auto* ids=P<int>(a,2)+size_t(row)*active;
+  auto* weights=P<float>(a,3)+size_t(row)*active;
+  __shared__ float scores[512],probs[512];
+  __shared__ Best partial[T/32];
+  __shared__ int nonfinite;
+  if(tid==0)nonfinite=0;
+  __syncthreads();
+  for(int i=tid;i<experts;i+=T) {
+    probs[i]=sigmoid(logits[i]);
+    scores[i]=probs[i]+bias[i];
+    if(!isfinite(scores[i]))atomicExch(&nonfinite,1);
+  }
+  __syncthreads();
+  if(nonfinite) {if(tid==0)route_scalar_row(a);return;}
+  for(int k=0;k<active;++k) {
+    Best best{-INFINITY,0x7fffffff};
+    for(int i=tid;i<experts;i+=T) {
+      if(scores[i]!=-INFINITY)best=better(best,Best{scores[i],i});
+    }
+    best=block_best(best,partial);
+    if(tid==0) {
+      ids[k]=best.id;
+      weights[k]=probs[best.id];
+      scores[best.id]=-INFINITY;
+    }
+    __syncthreads();
+  }
+  if(tid==0) {
+    float total=0.f;
+    for(int k=0;k<active;++k)total+=weights[k];
+    const float scale=a.f[0]/total;
+    for(int k=0;k<active;++k)weights[k]*=scale;
+  }
+}
+__global__ void argmax_partial(Call a) {
+  const int tid=threadIdx.x;
+  const auto* logits=P<float>(a,0);
+  Best best{-INFINITY,0x7fffffff};
+  for(int64_t i=int64_t(blockIdx.x)*T+tid;i<a.n[0];i+=int64_t(gridDim.x)*T) {
+    const float score=logits[i];
+    if(score>-INFINITY)best=better(best,Best{score,int(i)});
+  }
+  __shared__ Best partial[T/32];
+  best=block_best(best,partial);
+  if(tid==0) {
+    P<float>(a,1)[blockIdx.x]=best.score;
+    P<int>(a,2)[blockIdx.x]=best.id;
+  }
+}
+__global__ void argmax_final(Call a,int count) {
+  Best best{-INFINITY,0x7fffffff};
+  for(int i=threadIdx.x;i<count;i+=T)
+    best=better(best,Best{P<float>(a,1)[i],P<int>(a,2)[i]});
+  __shared__ Best partial[T/32];
+  best=block_best(best,partial);
+  if(threadIdx.x==0)P<uint32_t>(a,3)[0]=best.id==0x7fffffff?0u:uint32_t(best.id);
+}
 template<bool Down> __global__ void expert(Call a) {
-  const int row=blockIdx.x, slot=blockIdx.y;
-  const int cols=a.n[1], rows=a.n[0];
+  const int rows=a.n[0], cols=a.n[1], slot=blockIdx.y;
+  const int warp=threadIdx.x/32, lane=threadIdx.x&31;
+  const int row=blockIdx.x*8+warp;
+  if(row>=rows)return;
   auto p=P<ExpertPtrs>(a,0)[P<int>(a,1)[slot]];
   const auto* w=(Down?p.down:p.up)+size_t(row)*(cols/2);
   const auto* scales=(Down?p.down_scale:p.up_scale)+size_t(row)*(cols/32);
   const auto* x=P<float>(a,2)+(Down?size_t(slot)*cols:0);
   float z=0;
-  // Each iteration gathers a packed byte and two activations.
-  for(int i=threadIdx.x;i<cols/2;i+=T) {
-    uint8_t wb=w[i];
-    const float scale=ldexpf(1.f,int(scales[i/16])-127);
+  for(int i=lane;i<cols/2;i+=32) {
+    const uint8_t wb=w[i];
+    const float scale=__uint_as_float(uint32_t(scales[i>>4])<<23);
     z=fmaf(e2m1(wb&15)*scale,x[2*i],z);
     z=fmaf(e2m1(wb>>4)*scale,x[2*i+1],z);
   }
-  __shared__ float tmp[T];
-  z=sum(z,tmp);
-  if(threadIdx.x==0)P<float>(a,3)[size_t(slot)*rows+row]=Down?z:relu2(z,a.f[0]);
+#if defined(__HIPCC__)
+  constexpr unsigned long long shfl_mask = ~0ull;
+#else
+  constexpr unsigned shfl_mask = 0xffffffffu;
+#endif
+  for(int off=16;off>0;off>>=1) z+=__shfl_down_sync(shfl_mask,z,off,32);
+  if(lane==0)P<float>(a,3)[size_t(slot)*rows+row]=Down?z:relu2(z,a.f[0]);
 }
 __global__ void expert_reduce(Call a) {
   const int i=blockIdx.x*blockDim.x+threadIdx.x;
@@ -489,12 +653,25 @@ __global__ void index_score_batch(Call a) {
     const auto* key=cache+size_t(row)*stride;
     const float scale=*reinterpret_cast<const float*>(key+width);
     float score=0;
-    for(int h=0;h<heads;++h) {
-      float dot=0;
-      for(int i=lane;i<width;i+=32)
-        dot=fmaf(iq[h*width+i],e4m3(key[i])*scale,dot);
-      dot=warp_sum(dot);
-      if(lane==0)score+=iw[h]*fmaxf(dot,0.f);
+    if(width==128) {
+      const uint32_t raw=*reinterpret_cast<const uint32_t*>(key+lane*4);
+      float kv[4];
+      #pragma unroll
+      for(int t=0;t<4;++t) kv[t]=e4m3(std::uint8_t(raw>>(t*8))) * scale;
+      for(int h=0;h<heads;++h) {
+        const float* q=iq+h*width+lane*4;
+        float dot=fmaf(q[0],kv[0],fmaf(q[1],kv[1],fmaf(q[2],kv[2],q[3]*kv[3])));
+        dot=warp_sum(dot);
+        if(lane==0)score+=iw[h]*fmaxf(dot,0.f);
+      }
+    } else {
+      for(int h=0;h<heads;++h) {
+        float dot=0;
+        for(int i=lane;i<width;i+=32)
+          dot=fmaf(iq[h*width+i],e4m3(key[i])*scale,dot);
+        dot=warp_sum(dot);
+        if(lane==0)score+=iw[h]*fmaxf(dot,0.f);
+      }
     }
     if(lane==0)scores[row]=score*rsqrtf(float(width*heads));
   }
@@ -631,39 +808,94 @@ __global__ void attention_batch(Call a) {
   const auto* cache=P<uint8_t>(a,1);
   auto* mix=P<float>(a,3)+size_t(b)*heads*width;
   __shared__ float scores[2048];
-  __shared__ int indices[2048];
-  __shared__ float tmp[T];
+  __shared__ float vpart[4][256];
+  __shared__ float tmp[4];
   const bool identity=len<=topk;
-  const int warp=d/32,lane=d&31,warps=blockDim.x/32;
+  const int warp=d/32,lane=d&31;
   const auto* q=P<float>(a,0)+size_t(b)*heads*width+size_t(h)*width;
   const auto* selected_ids=P<int>(a,2)+size_t(b)*topk;
-  for(int j=d;j<selected;j+=T)indices[j]=identity?j:selected_ids[j];
-  __syncthreads();
-  for(int j=warp;j<selected;j+=warps) {
-    const auto* row=cache+size_t(indices[j])*stride;
-    const auto* scales=reinterpret_cast<const float*>(row+2*width);
-    float z=0;
-    for(int i=lane;i<width;i+=32)z=fmaf(q[i],e4m3(row[i])*scales[i/T],z);
-    z=warp_sum(z);
-    if(lane==0)scores[j]=z*rsqrtf(float(width));
+  auto index_of=[&](int j)->int { return identity?j:selected_ids[j]; };
+  for(int j=warp;j<selected;j+=4) {
+    const auto* row=cache+size_t(index_of(j))*stride;
+    const float scale=reinterpret_cast<const float*>(row+2*width)[lane>>4];
+    const uint2 raw=*reinterpret_cast<const uint2*>(row+lane*8);
+    const float* qv=q+lane*8;
+    const std::uint32_t bytes[2]={raw.x,raw.y};
+    float dot=0;
+    #pragma unroll
+    for(int w=0;w<2;++w) {
+      const std::uint32_t word=bytes[w];
+      #pragma unroll
+      for(int t=0;t<4;++t) {
+        const int i=w*4+t;
+        dot=fmaf(qv[i],e4m3(std::uint8_t(word>>(t*8)))*scale,dot);
+      }
+    }
+    dot=warp_sum(dot);
+    if(lane==0) scores[j]=dot*rsqrtf(float(width));
   }
   __syncthreads();
   float mx=-INFINITY;
-  for(int j=d;j<selected;j+=T)mx=fmaxf(mx,scores[j]);
-  mx=maximum(mx,tmp);
-  float zsum=0;
-  for(int j=d;j<selected;j+=T){scores[j]=expf(scores[j]-mx);zsum+=scores[j];}
-  zsum=sum(zsum,tmp);
-  for(int j=d;j<selected;j+=T)scores[j]/=zsum;
+  for(int j=d;j<selected;j+=T) mx=fmaxf(mx,scores[j]);
+  #pragma unroll
+  for(int off=16;off>0;off>>=1)
+    mx=fmaxf(mx,__shfl_down_sync(
+#if defined(__HIPCC__)
+        ~0ull,
+#else
+        0xffffffffu,
+#endif
+        mx,off,32));
+  if(lane==0) tmp[warp]=mx;
   __syncthreads();
-  for(int dd=d;dd<width;dd+=T) {
-    float out=0;
-    for(int j=0;j<selected;++j) {
-      const auto* row=cache+size_t(indices[j])*stride;
-      const auto* scales=reinterpret_cast<const float*>(row+2*width);
-      out=fmaf(scores[j],e4m3(row[width+dd])*scales[(width+dd)/T],out);
+  mx=fmaxf(fmaxf(tmp[0],tmp[1]),fmaxf(tmp[2],tmp[3]));
+  float zsum=0;
+  for(int j=d;j<selected;j+=T) {
+    const float e=expf(scores[j]-mx);
+    scores[j]=e;
+    zsum+=e;
+  }
+  #pragma unroll
+  for(int off=16;off>0;off>>=1)
+    zsum+=__shfl_down_sync(
+#if defined(__HIPCC__)
+        ~0ull,
+#else
+        0xffffffffu,
+#endif
+        zsum,off,32);
+  if(lane==0) tmp[warp]=zsum;
+  __syncthreads();
+  zsum=tmp[0]+tmp[1]+tmp[2]+tmp[3];
+  const float inv_z=1.f/zsum;
+  for(int j=d;j<selected;j+=T) scores[j]*=inv_z;
+  __syncthreads();
+  float acc[8]={0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f};
+  for(int j=warp;j<selected;j+=4) {
+    const auto* row=cache+size_t(index_of(j))*stride;
+    const float scale=reinterpret_cast<const float*>(row+2*width)[(width+lane*8)>>7];
+    const float w=scores[j];
+    const uint2 raw=*reinterpret_cast<const uint2*>(row+width+lane*8);
+    const std::uint32_t bytes[2]={raw.x,raw.y};
+    #pragma unroll
+    for(int wi=0;wi<2;++wi) {
+      const std::uint32_t word=bytes[wi];
+      #pragma unroll
+      for(int t=0;t<4;++t) {
+        const int i=wi*4+t;
+        acc[i]=fmaf(w,e4m3(std::uint8_t(word>>(t*8)))*scale,acc[i]);
+      }
     }
-    mix[size_t(h)*width+dd]=out;
+  }
+  #pragma unroll
+  for(int i=0;i<8;++i) vpart[warp][lane*8+i]=acc[i];
+  __syncthreads();
+  if(warp==0) {
+    for(int i=0;i<8;++i) {
+      const float v=vpart[0][lane*8+i]+vpart[1][lane*8+i]+
+          vpart[2][lane*8+i]+vpart[3][lane*8+i];
+      mix[size_t(h)*width+lane*8+i]=v;
+    }
   }
 }
 int blocks(int64_t n) {return int((n+T-1)/T);}
@@ -750,6 +982,67 @@ int dense_gemm(const void* w,const void* x,void* y,int64_t N,int64_t K,int64_t B
 }
 #endif
 }  // namespace
+
+struct ProfileEvent {
+  int category;
+  RT(Event_t) event;
+};
+struct ProfileState {
+  std::mutex mutex;
+  std::vector<ProfileEvent> events;
+};
+ProfileState g_profile[16];
+extern "C" int nc_profile_begin(int ordinal) {
+  const auto r = RT(SetDevice)(ordinal);
+  if (r != RT(Success)) return int(r);
+  if (ordinal < 0 || ordinal >= 16) return -1;
+  std::lock_guard<std::mutex> lock(g_profile[ordinal].mutex);
+  for (auto& e : g_profile[ordinal].events) RT(EventDestroy)(e.event);
+  g_profile[ordinal].events.clear();
+  return 0;
+}
+extern "C" int nc_profile_mark(int ordinal, int category) {
+  const auto r = RT(SetDevice)(ordinal);
+  if (r != RT(Success)) return int(r);
+  if (ordinal < 0 || ordinal >= 16) return -1;
+  RT(Event_t event{});
+  const auto st = RT(EventCreate)(&event);
+  if (st != RT(Success)) return int(st);
+  const auto rec = RT(EventRecord)(event, nullptr);
+  if (rec != RT(Success)) {
+    (void)RT(EventDestroy)(event);
+    return int(rec);
+  }
+  std::lock_guard<std::mutex> lock(g_profile[ordinal].mutex);
+  g_profile[ordinal].events.push_back({category, event});
+  return 0;
+}
+extern "C" int nc_profile_report(int ordinal, double* milliseconds) {
+  if (ordinal < 0 || ordinal >= 16) return -1;
+  const auto r = RT(SetDevice)(ordinal);
+  if (r != RT(Success)) return int(r);
+  const auto st = RT(DeviceSynchronize)();
+  if (st != RT(Success)) return int(st);
+  std::array<double, 16> sums{};
+  std::lock_guard<std::mutex> lock(g_profile[ordinal].mutex);
+  auto& events = g_profile[ordinal].events;
+  for (std::size_t i = 0; i + 1 < events.size(); ++i) {
+    float elapsed = 0.f;
+    const auto et = RT(EventElapsedTime)(&elapsed, events[i].event, events[i + 1].event);
+    if (et != RT(Success)) {
+      for (auto& e : events) RT(EventDestroy)(e.event);
+      events.clear();
+      return int(et);
+    }
+    if (events[i].category >= 0 && events[i].category < 16)
+      sums[events[i].category] += elapsed;
+  }
+  for (auto& e : events) RT(EventDestroy)(e.event);
+  events.clear();
+  for (int i = 0; i < 16; ++i) milliseconds[i] = sums[i];
+  return 0;
+}
+
 extern "C" int nc_launch(int ordinal,int opcode,const Call* p) {
   auto rc=RT(SetDevice)(ordinal);
   if(rc!=RT(Success))return int(rc);
@@ -757,7 +1050,11 @@ extern "C" int nc_launch(int ordinal,int opcode,const Call* p) {
   switch(static_cast<Op>(opcode)) {
     case Op::kEmbed: embed<<<blocks(a.n[0]*a.n[1]),T>>>(a);break;
     case Op::kWideRead: wide_read<<<blocks(int64_t(a.n[0])*(a.n[2]>0?a.n[2]:1)),T>>>(a);break;
-    case Op::kWideWrite: wide_write<<<blocks(int64_t(a.n[0])*a.n[1]*(a.n[2]>0?a.n[2]:1)),T>>>(a);break;
+    case Op::kWideWrite:
+      if((a.n[0]&3)==0) wide_write<<<dim3(int((a.n[0]+T*4-1)/(T*4)),int(a.n[1]),int(a.n[2]>0?a.n[2]:1)),T>>>(a);
+      else wide_write<<<blocks(int64_t(a.n[0])*a.n[1]*(a.n[2]>0?a.n[2]:1)),T>>>(a);
+      break;
+    case Op::kReadNorm: read_norm<<<int(a.n[2]>0?a.n[2]:1),T,size_t(a.n[0])*sizeof(float)>>>(a);break;
     case Op::kNorm: norm<<<a.n[1],T>>>(a);break;
     case Op::kGemv: {
       const bool vec = a.p[3]==nullptr && a.n[0]>0 && a.n[1]>0 && (a.n[1]&7)==0 &&
@@ -792,13 +1089,42 @@ extern "C" int nc_launch(int ordinal,int opcode,const Call* p) {
     case Op::kAdd: add<<<blocks(a.n[0]),T>>>(a);break;
     case Op::kConv: conv<<<blocks(a.n[0]),T>>>(a);break;
     case Op::kConvBatch: conv_batch<<<blocks(a.n[0]),T>>>(a);break;
-    case Op::kGdp: gdp<<<dim3(a.n[1],a.n[3]),T>>>(a);break;
-    case Op::kGdpChunk: gdp_chunk<<<dim3(a.n[1],a.n[3]),T>>>(a);break;
+    case Op::kGdp: {
+      Call b=a; b.n[4]=1;
+      gdp_chunk<<<dim3((int(a.n[1])+3)/4,a.n[3]),T>>>(b);break;
+    }
+    case Op::kGdpChunk: gdp_chunk<<<dim3((int(a.n[1])+3)/4,a.n[3]),T>>>(a);break;
     case Op::kGatedRms: gated_rms<<<a.n[1],T>>>(a);break;
     case Op::kGatedRmsBatch: gated_rms_batch<<<dim3(a.n[1],a.n[2]),T>>>(a);break;
-    case Op::kRoute: route<<<int(a.n[2]>0?a.n[2]:1),1>>>(a);break;
-    case Op::kExpertUp: expert<false><<<dim3(a.n[0],a.n[2]),T>>>(a);break;
-    case Op::kExpertDown: expert<true><<<dim3(a.n[0],a.n[2]),T>>>(a);break;
+    case Op::kRoute:
+      if(a.n[0]<=0||a.n[1]<=0||a.n[1]>a.n[0])return -1;
+      route_parallel<<<int(a.n[2]>0?a.n[2]:1),T>>>(a);break;
+    case Op::kRouteScalar: route_scalar<<<int(a.n[2]>0?a.n[2]:1),1>>>(a);break;
+    case Op::kArgmax: {
+      if(a.n[0]<=0||a.n[0]>0x7fffffff||!a.p[0]||!a.p[1]||!a.p[2]||!a.p[3])return -1;
+      static thread_local int last_ordinal=-1, units=0;
+      if(last_ordinal!=ordinal) {
+#if defined(__HIPCC__)
+        hipDeviceProp_t prop{};
+        const auto st=hipGetDeviceProperties(&prop,ordinal);
+#else
+        cudaDeviceProp prop{};
+        const auto st=cudaGetDeviceProperties(&prop,ordinal);
+#endif
+        if(st!=RT(Success))return int(st);
+        units=prop.multiProcessorCount;
+        last_ordinal=ordinal;
+      }
+      const int n=std::max(1,std::min({4*units,nemochonk::gpu::kArgmaxMaxBlocks,
+                                    int((a.n[0]+T-1)/T)}));
+      argmax_partial<<<n,T>>>(a);
+      const auto st=RT(GetLastError)();
+      if(st!=RT(Success))return int(st);
+      argmax_final<<<1,T>>>(a,n);
+      break;
+    }
+    case Op::kExpertUp: expert<false><<<dim3((int(a.n[0])+7)/8,a.n[2]),256>>>(a);break;
+    case Op::kExpertDown: expert<true><<<dim3((int(a.n[0])+7)/8,a.n[2]),256>>>(a);break;
     case Op::kExpertReduce: expert_reduce<<<blocks(a.n[0]),T>>>(a);break;
     case Op::kQuantRound: quant_round<<<a.n[0]/a.n[1],a.n[1]>>>(a);break;
     case Op::kCacheWrite:

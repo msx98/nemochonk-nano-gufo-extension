@@ -1,0 +1,1 @@
+{"completed": true, "checks": {"off_pp2048_tok_s_median": 160.59751483527796, "off_pp2048_cache_n_max": 0, "off_decode_tok_s_median": 8.880435424799314, "off_decode_min_generated": 1, "off_decode_ge_128": false, "off_disk_rchar_max_delta": 6019920, "target_pp2048_ge_100": true, "target_pp2048_ge_200": false, "target_tg_ge_10": false, "target_tg_ge_15": false}}

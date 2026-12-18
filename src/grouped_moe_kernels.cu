@@ -21,7 +21,7 @@ using nemochonk::gpu::GroupedMoeCall;
 
 namespace {
 constexpr int kThreads = 256;
-constexpr int kGemmThreads = 128;
+constexpr int kGemmThreads = 256;
 constexpr int kTileM = nemochonk::gpu::kGroupedMoeTileM;
 constexpr int kTileN = nemochonk::gpu::kGroupedMoeTileN;
 constexpr int kKBlock = 64;
@@ -29,6 +29,63 @@ constexpr int kKBlock = 64;
 __device__ __constant__ float kE2m1[16] = {
     0.f, .5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f,
     -0.f, -.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f};
+
+__device__ __constant__ std::uint16_t kBaseBf16[16] = {
+    0x0000u, 0x3f00u, 0x3f80u, 0x3fc0u, 0x4000u, 0x4040u, 0x4080u, 0x40c0u,
+    0x0000u, 0xbf00u, 0xbf80u, 0xbfc0u, 0xc000u, 0xc040u, 0xc080u, 0xc0c0u};
+
+__device__ __forceinline__ std::uint16_t f32_to_bf16_bits(float x) {
+  std::uint32_t u = __float_as_uint(x);
+  u += 0x7fffu + ((u >> 16) & 1u);
+  return std::uint16_t(u >> 16);
+}
+
+__device__ __forceinline__ void decode_group32_bf16(const std::uint8_t* packed,
+                                                    std::uint8_t e,
+                                                    const std::uint16_t* base,
+                                                    std::uint16_t* dst) {
+  const uint4 raw = *reinterpret_cast<const uint4*>(packed);
+  const std::uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
+  std::uint16_t out[32];
+  if (e >= 2 && e <= 252) {
+    const int shift = (int(e) - 127) * 128;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const std::uint32_t w = words[i];
+      #pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        const int nib = int((w >> (4 * j)) & 15u);
+        const int mag = nib & 7;
+        out[i * 8 + j] = mag == 0 ? std::uint16_t(0)
+                                  : std::uint16_t(int(base[nib]) + shift);
+      }
+    }
+  } else {
+    const float scale = e == 0 ? 5.8774717541114375e-39f
+                               : (e == 255 ? nanf("")
+                                           : __uint_as_float(std::uint32_t(e) << 23));
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const std::uint32_t w = words[i];
+      #pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        const int nib = int((w >> (4 * j)) & 15u);
+        out[i * 8 + j] = f32_to_bf16_bits(kE2m1[nib] * scale);
+      }
+    }
+  }
+  uint4* store = reinterpret_cast<uint4*>(dst);
+  #pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const std::uint16_t* o = out + i * 8;
+    uint4 v;
+    v.x = std::uint32_t(o[0]) | (std::uint32_t(o[1]) << 16);
+    v.y = std::uint32_t(o[2]) | (std::uint32_t(o[3]) << 16);
+    v.z = std::uint32_t(o[4]) | (std::uint32_t(o[5]) << 16);
+    v.w = std::uint32_t(o[6]) | (std::uint32_t(o[7]) << 16);
+    store[i] = v;
+  }
+}
 
 __device__ float e8m0(std::uint8_t e) {
   if (e == 255) return nanf("");
@@ -173,104 +230,6 @@ __global__ void gather_kernel(const float* latent_in, const int* sorted_slot,
 
 #if defined(__HIPCC__)
 template <bool IsUp>
-__global__ void grouped_gemm_kernel(const int* tile_expert, const int* tile_start,
-                                    const int* tile_count, const int* total_tiles,
-                                    const ExpertPtrs* experts, const float* input,
-                                    float* output, int out_cols, int k_dim,
-                                    float relu_clamp, int quantize) {
-  const int tile = blockIdx.y;
-  if (tile >= *total_tiles) return;
-  const int n0 = blockIdx.x * kTileN;
-  const int expert = tile_expert[tile];
-  const int start = tile_start[tile];
-  const int count = tile_count[tile];
-  const ExpertPtrs ep = experts[expert];
-  const std::uint8_t* w = (IsUp ? ep.up : ep.down) + std::size_t(n0) * (k_dim / 2);
-  const std::uint8_t* sc = (IsUp ? ep.up_scale : ep.down_scale) + std::size_t(n0) * (k_dim / 32);
-  __shared__ float sA[kTileM][32];
-  __shared__ float sB[kTileN][32];
-  __shared__ float sC[kTileM][kTileN];
-  const int tid = threadIdx.x;
-  const int row_base = (tid / 32) * 4;
-  const int col_base = (tid % 32) * 2;
-  float acc[4][2] = {};
-  for (int k0 = 0; k0 < k_dim; k0 += 32) {
-    for (int idx = tid; idx < kTileM * 32; idx += kGemmThreads) {
-      const int m = idx / 32, kk = idx % 32;
-      const int pos = start + m;
-      const int gk = k0 + kk;
-      float v = 0.f;
-      if (m < count && gk < k_dim) v = input[std::size_t(pos) * k_dim + gk];
-      sA[m][kk] = v;
-    }
-    for (int idx = tid; idx < kTileN * 32; idx += kGemmThreads) {
-      const int nn = idx / 32, kk = idx % 32;
-      const int gk = k0 + kk;
-      float v = 0.f;
-      if (n0 + nn < out_cols && gk < k_dim) {
-        const std::uint8_t packed = w[std::size_t(nn) * (k_dim / 2) + (gk >> 1)];
-        const std::uint8_t scale = sc[std::size_t(nn) * (k_dim / 32) + (gk >> 5)];
-        v = decode_weight(packed, scale, gk & 1);
-      }
-      sB[nn][kk] = v;
-    }
-    __syncthreads();
-    for (int kk = 0; kk < 32; ++kk) {
-      const float a0 = sA[row_base][kk];
-      const float a1 = sA[row_base + 1][kk];
-      const float a2 = sA[row_base + 2][kk];
-      const float a3 = sA[row_base + 3][kk];
-      const float b0 = sB[col_base][kk];
-      const float b1 = sB[col_base + 1][kk];
-      acc[0][0] = fmaf(a0, b0, acc[0][0]);
-      acc[1][0] = fmaf(a1, b0, acc[1][0]);
-      acc[2][0] = fmaf(a2, b0, acc[2][0]);
-      acc[3][0] = fmaf(a3, b0, acc[3][0]);
-      acc[0][1] = fmaf(a0, b1, acc[0][1]);
-      acc[1][1] = fmaf(a1, b1, acc[1][1]);
-      acc[2][1] = fmaf(a2, b1, acc[2][1]);
-      acc[3][1] = fmaf(a3, b1, acc[3][1]);
-    }
-    __syncthreads();
-  }
-  if (IsUp && quantize) {
-    for (int r = 0; r < 4; ++r) {
-      const int col = col_base;
-      if (col < out_cols) sC[row_base + r][col] = acc[r][0];
-      if (col + 1 < out_cols) sC[row_base + r][col + 1] = acc[r][1];
-    }
-    __syncthreads();
-    if (tid < count * (kTileN / 32)) {
-      const int row = tid / (kTileN / 32), grp = tid % (kTileN / 32);
-      const int c0 = n0 + grp * 32;
-      if (c0 < out_cols) {
-        float vals[32];
-        const int width = out_cols - c0 < 32 ? out_cols - c0 : 32;
-        float amax = 0.f;
-        for (int j = 0; j < width; ++j) {
-          vals[j] = relu2(sC[row][grp * 32 + j], relu_clamp);
-          amax = fmaxf(amax, fabsf(vals[j]));
-        }
-        const float scale = block_scale(amax);
-        float* dst = output + std::size_t(start + row) * out_cols + c0;
-        for (int j = 0; j < width; ++j)
-          dst[j] = scale == 0.f ? 0.f : e4m3(pack_e4m3(vals[j] / scale)) * scale;
-      }
-    }
-  } else {
-    for (int r = 0; r < 4; ++r) {
-      if (row_base + r >= count) continue;
-      for (int c = 0; c < 2; ++c) {
-        const int col = col_base + c;
-        if (n0 + col >= out_cols) continue;
-        const float v = IsUp ? relu2(acc[r][c], relu_clamp) : acc[r][c];
-        output[std::size_t(start + row_base + r) * out_cols + n0 + col] = v;
-      }
-    }
-  }
-}
-
-template <bool IsUp>
 __global__ void grouped_gemm_rocwmma(const int* tile_expert, const int* tile_start,
                                      const int* tile_count, const int* total_tiles,
                                      const ExpertPtrs* experts, const float* input,
@@ -286,71 +245,93 @@ __global__ void grouped_gemm_rocwmma(const int* tile_expert, const int* tile_sta
   const std::uint8_t* w = (IsUp ? ep.up : ep.down) + std::size_t(n0) * (k_dim / 2);
   const std::uint8_t* sc = (IsUp ? ep.up_scale : ep.down_scale) + std::size_t(n0) * (k_dim / 32);
   using Bf16 = rw::bfloat16_t;
-  __shared__ Bf16 sA[kTileM][kKBlock];
-  __shared__ Bf16 sB[kTileN][kKBlock];
-  __shared__ float sC[kTileM][kTileN];
+  __shared__ alignas(16) std::uint16_t sA_bits[kTileM][kKBlock];
+  __shared__ alignas(16) std::uint16_t sB_bits[kTileN][kKBlock];
+  __shared__ float sC[16][kTileN];
+  __shared__ std::uint16_t sBase[16];
   const int tid = threadIdx.x;
   const int wave = tid / 32;
   const int n_base = wave * 16;
-  rw::fragment<rw::accumulator, 16, 16, 16, float> acc;
-  rw::fill_fragment(acc, 0.f);
+  const int active = (count + 15) >> 4;
+  if (tid < 16) sBase[tid] = kBaseBf16[tid];
+  rw::fragment<rw::accumulator, 16, 16, 16, float> acc[4];
+  for (int msub = 0; msub < active; ++msub) rw::fill_fragment(acc[msub], 0.f);
+  __syncthreads();
   for (int k0 = 0; k0 < k_dim; k0 += kKBlock) {
-    for (int idx = tid; idx < kTileM * kKBlock; idx += kGemmThreads) {
-      const int m = idx / kKBlock, kk = idx % kKBlock;
-      const int pos = start + m;
-      const int gk = k0 + kk;
-      float v = 0.f;
-      if (m < count && gk < k_dim) v = input[std::size_t(pos) * k_dim + gk];
-      sA[m][kk] = Bf16(v);
-    }
-    for (int idx = tid; idx < kTileN * kKBlock; idx += kGemmThreads) {
-      const int nn = idx / kKBlock, kk = idx % kKBlock;
-      const int gk = k0 + kk;
-      float v = 0.f;
-      if (n0 + nn < out_cols && gk < k_dim) {
-        const std::uint8_t packed = w[std::size_t(nn) * (k_dim / 2) + (gk >> 1)];
-        const std::uint8_t scale = sc[std::size_t(nn) * (k_dim / 32) + (gk >> 5)];
-        v = decode_weight(packed, scale, gk & 1);
+    {
+      constexpr int kVec = kKBlock / 4;
+      const int total = active * 16 * kVec;
+      for (int idx = tid; idx < total; idx += kGemmThreads) {
+        const int m = idx / kVec;
+        const int kk = (idx % kVec) * 4;
+        uint2 packed = {0u, 0u};
+        if (m < count) {
+          const float4 v = *reinterpret_cast<const float4*>(
+              input + std::size_t(start + m) * k_dim + k0 + kk);
+          packed.x = std::uint32_t(f32_to_bf16_bits(v.x)) |
+                     (std::uint32_t(f32_to_bf16_bits(v.y)) << 16);
+          packed.y = std::uint32_t(f32_to_bf16_bits(v.z)) |
+                     (std::uint32_t(f32_to_bf16_bits(v.w)) << 16);
+        }
+        *reinterpret_cast<uint2*>(&sA_bits[m][kk]) = packed;
       }
-      sB[nn][kk] = Bf16(v);
+    }
+    {
+      const int nn = tid >> 1, g = tid & 1;
+      std::uint16_t* dst = &sB_bits[nn][g * 32];
+      const int gk = k0 + g * 32;
+      if (n0 + nn < out_cols && gk < k_dim) {
+        const std::uint8_t* packed = w + std::size_t(nn) * (k_dim / 2) + (gk >> 1);
+        const std::uint8_t e = sc[std::size_t(nn) * (k_dim / 32) + (gk >> 5)];
+        decode_group32_bf16(packed, e, sBase, dst);
+      } else {
+        #pragma unroll
+        for (int j = 0; j < 32; ++j) dst[j] = 0;
+      }
     }
     __syncthreads();
     for (int kk = 0; kk < kKBlock; kk += 16) {
-      rw::fragment<rw::matrix_a, 16, 16, 16, Bf16, rw::row_major> fa;
       rw::fragment<rw::matrix_b, 16, 16, 16, Bf16, rw::col_major> fb;
-      rw::load_matrix_sync(fa, &sA[0][kk], kKBlock);
-      rw::load_matrix_sync(fb, &sB[n_base][kk], kKBlock);
-      rw::mma_sync(acc, fa, fb, acc);
+      rw::load_matrix_sync(fb, reinterpret_cast<Bf16*>(&sB_bits[n_base][kk]), kKBlock);
+      for (int msub = 0; msub < active; ++msub) {
+        rw::fragment<rw::matrix_a, 16, 16, 16, Bf16, rw::row_major> fa;
+        rw::load_matrix_sync(fa, reinterpret_cast<Bf16*>(&sA_bits[msub * 16][kk]), kKBlock);
+        rw::mma_sync(acc[msub], fa, fb, acc[msub]);
+      }
     }
     __syncthreads();
   }
-  rw::store_matrix_sync(&sC[0][n_base], acc, kTileN, rw::mem_row_major);
-  __syncthreads();
-  if (IsUp && quantize) {
-    if (tid < count * (kTileN / 32)) {
-      const int row = tid / (kTileN / 32), grp = tid % (kTileN / 32);
-      const int c0 = n0 + grp * 32;
-      if (c0 < out_cols) {
-        float vals[32];
-        const int width = out_cols - c0 < 32 ? out_cols - c0 : 32;
-        float amax = 0.f;
-        for (int j = 0; j < width; ++j) {
-          vals[j] = relu2(sC[row][grp * 32 + j], relu_clamp);
-          amax = fmaxf(amax, fabsf(vals[j]));
+  for (int msub = 0; msub < active; ++msub) {
+    rw::store_matrix_sync(&sC[0][n_base], acc[msub], kTileN, rw::mem_row_major);
+    __syncthreads();
+    const int rows = count - msub * 16 < 16 ? count - msub * 16 : 16;
+    if (IsUp && quantize) {
+      for (int idx = tid; idx < rows * (kTileN / 32); idx += kGemmThreads) {
+        const int row = idx / (kTileN / 32), grp = idx % (kTileN / 32);
+        const int c0 = n0 + grp * 32;
+        if (c0 < out_cols) {
+          float vals[32];
+          const int width = out_cols - c0 < 32 ? out_cols - c0 : 32;
+          float amax = 0.f;
+          for (int j = 0; j < width; ++j) {
+            vals[j] = relu2(sC[row][grp * 32 + j], relu_clamp);
+            amax = fmaxf(amax, fabsf(vals[j]));
+          }
+          const float scale = block_scale(amax);
+          float* dst = output + std::size_t(start + msub * 16 + row) * out_cols + c0;
+          for (int j = 0; j < width; ++j)
+            dst[j] = scale == 0.f ? 0.f : e4m3(pack_e4m3(vals[j] / scale)) * scale;
         }
-        const float scale = block_scale(amax);
-        float* dst = output + std::size_t(start + row) * out_cols + c0;
-        for (int j = 0; j < width; ++j)
-          dst[j] = scale == 0.f ? 0.f : e4m3(pack_e4m3(vals[j] / scale)) * scale;
+      }
+    } else {
+      for (int idx = tid; idx < rows * kTileN; idx += kGemmThreads) {
+        const int row = idx / kTileN, col = idx % kTileN;
+        if (n0 + col >= out_cols) continue;
+        const float v = IsUp ? relu2(sC[row][col], relu_clamp) : sC[row][col];
+        output[std::size_t(start + msub * 16 + row) * out_cols + n0 + col] = v;
       }
     }
-  } else {
-    for (int idx = tid; idx < kTileM * kTileN; idx += kGemmThreads) {
-      const int row = idx / kTileN, col = idx % kTileN;
-      if (row >= count || n0 + col >= out_cols) continue;
-      const float v = IsUp ? relu2(sC[row][col], relu_clamp) : sC[row][col];
-      output[std::size_t(start + row) * out_cols + n0 + col] = v;
-    }
+    __syncthreads();
   }
 }
 #else
@@ -369,72 +350,94 @@ __global__ void grouped_gemm_kernel(const int* tile_expert, const int* tile_star
   const ExpertPtrs ep = experts[expert];
   const std::uint8_t* w = (IsUp ? ep.up : ep.down) + std::size_t(n0) * (k_dim / 2);
   const std::uint8_t* sc = (IsUp ? ep.up_scale : ep.down_scale) + std::size_t(n0) * (k_dim / 32);
-  __shared__ __nv_bfloat16 sA[kTileM][kKBlock];
-  __shared__ __nv_bfloat16 sB[kTileN][kKBlock];
-  __shared__ float sC[kTileM][kTileN];
+  __shared__ alignas(16) std::uint16_t sA_bits[kTileM][kKBlock];
+  __shared__ alignas(16) std::uint16_t sB_bits[kTileN][kKBlock];
+  __shared__ float sC[16][kTileN];
+  __shared__ std::uint16_t sBase[16];
   const int tid = threadIdx.x;
   const int warp = tid / 32;
   const int n_base = warp * 16;
+  const int active = (count + 15) >> 4;
+  if (tid < 16) sBase[tid] = kBaseBf16[tid];
   namespace wmma = nvcuda::wmma;
-  wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
-  wmma::fill_fragment(acc, 0.f);
+  wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[4];
+  for (int msub = 0; msub < active; ++msub) wmma::fill_fragment(acc[msub], 0.f);
+  __syncthreads();
   for (int k0 = 0; k0 < k_dim; k0 += kKBlock) {
-    for (int idx = tid; idx < kTileM * kKBlock; idx += kGemmThreads) {
-      const int m = idx / kKBlock, kk = idx % kKBlock;
-      const int pos = start + m;
-      const int gk = k0 + kk;
-      float v = 0.f;
-      if (m < count && gk < k_dim) v = input[std::size_t(pos) * k_dim + gk];
-      sA[m][kk] = __float2bfloat16_rn(v);
-    }
-    for (int idx = tid; idx < kTileN * kKBlock; idx += kGemmThreads) {
-      const int nn = idx / kKBlock, kk = idx % kKBlock;
-      const int gk = k0 + kk;
-      float v = 0.f;
-      if (n0 + nn < out_cols && gk < k_dim) {
-        const std::uint8_t packed = w[std::size_t(nn) * (k_dim / 2) + (gk >> 1)];
-        const std::uint8_t scale = sc[std::size_t(nn) * (k_dim / 32) + (gk >> 5)];
-        v = decode_weight(packed, scale, gk & 1);
+    {
+      constexpr int kVec = kKBlock / 4;
+      const int total = active * 16 * kVec;
+      for (int idx = tid; idx < total; idx += kGemmThreads) {
+        const int m = idx / kVec;
+        const int kk = (idx % kVec) * 4;
+        uint2 packed = {0u, 0u};
+        if (m < count) {
+          const float4 v = *reinterpret_cast<const float4*>(
+              input + std::size_t(start + m) * k_dim + k0 + kk);
+          packed.x = std::uint32_t(f32_to_bf16_bits(v.x)) |
+                     (std::uint32_t(f32_to_bf16_bits(v.y)) << 16);
+          packed.y = std::uint32_t(f32_to_bf16_bits(v.z)) |
+                     (std::uint32_t(f32_to_bf16_bits(v.w)) << 16);
+        }
+        *reinterpret_cast<uint2*>(&sA_bits[m][kk]) = packed;
       }
-      sB[nn][kk] = __float2bfloat16_rn(v);
+    }
+    {
+      const int nn = tid >> 1, g = tid & 1;
+      std::uint16_t* dst = &sB_bits[nn][g * 32];
+      const int gk = k0 + g * 32;
+      if (n0 + nn < out_cols && gk < k_dim) {
+        const std::uint8_t* packed = w + std::size_t(nn) * (k_dim / 2) + (gk >> 1);
+        const std::uint8_t e = sc[std::size_t(nn) * (k_dim / 32) + (gk >> 5)];
+        decode_group32_bf16(packed, e, sBase, dst);
+      } else {
+        #pragma unroll
+        for (int j = 0; j < 32; ++j) dst[j] = 0;
+      }
     }
     __syncthreads();
     for (int kk = 0; kk < kKBlock; kk += 16) {
-      wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> fa;
       wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::col_major> fb;
-      wmma::load_matrix_sync(fa, &sA[0][kk], kKBlock);
-      wmma::load_matrix_sync(fb, &sB[n_base][kk], kKBlock);
-      wmma::mma_sync(acc, fa, fb, acc);
+      wmma::load_matrix_sync(fb, reinterpret_cast<__nv_bfloat16*>(&sB_bits[n_base][kk]), kKBlock);
+      for (int msub = 0; msub < active; ++msub) {
+        wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> fa;
+        wmma::load_matrix_sync(fa, reinterpret_cast<__nv_bfloat16*>(&sA_bits[msub * 16][kk]), kKBlock);
+        wmma::mma_sync(acc[msub], fa, fb, acc[msub]);
+      }
     }
     __syncthreads();
   }
-  wmma::store_matrix_sync(&sC[0][n_base], acc, kTileN, wmma::mem_row_major);
-  __syncthreads();
-  if (IsUp && quantize) {
-    if (tid < count * (kTileN / 32)) {
-      const int row = tid / (kTileN / 32), grp = tid % (kTileN / 32);
-      const int c0 = n0 + grp * 32;
-      if (c0 < out_cols) {
-        float vals[32];
-        const int width = out_cols - c0 < 32 ? out_cols - c0 : 32;
-        float amax = 0.f;
-        for (int j = 0; j < width; ++j) {
-          vals[j] = relu2(sC[row][grp * 32 + j], relu_clamp);
-          amax = fmaxf(amax, fabsf(vals[j]));
+  for (int msub = 0; msub < active; ++msub) {
+    wmma::store_matrix_sync(&sC[0][n_base], acc[msub], kTileN, wmma::mem_row_major);
+    __syncthreads();
+    const int rows = count - msub * 16 < 16 ? count - msub * 16 : 16;
+    if (IsUp && quantize) {
+      for (int idx = tid; idx < rows * (kTileN / 32); idx += kGemmThreads) {
+        const int row = idx / (kTileN / 32), grp = idx % (kTileN / 32);
+        const int c0 = n0 + grp * 32;
+        if (c0 < out_cols) {
+          float vals[32];
+          const int width = out_cols - c0 < 32 ? out_cols - c0 : 32;
+          float amax = 0.f;
+          for (int j = 0; j < width; ++j) {
+            vals[j] = relu2(sC[row][grp * 32 + j], relu_clamp);
+            amax = fmaxf(amax, fabsf(vals[j]));
+          }
+          const float scale = block_scale(amax);
+          float* dst = output + std::size_t(start + msub * 16 + row) * out_cols + c0;
+          for (int j = 0; j < width; ++j)
+            dst[j] = scale == 0.f ? 0.f : e4m3(pack_e4m3(vals[j] / scale)) * scale;
         }
-        const float scale = block_scale(amax);
-        float* dst = output + std::size_t(start + row) * out_cols + c0;
-        for (int j = 0; j < width; ++j)
-          dst[j] = scale == 0.f ? 0.f : e4m3(pack_e4m3(vals[j] / scale)) * scale;
+      }
+    } else {
+      for (int idx = tid; idx < rows * kTileN; idx += kGemmThreads) {
+        const int row = idx / kTileN, col = idx % kTileN;
+        if (n0 + col >= out_cols) continue;
+        const float v = IsUp ? relu2(sC[row][col], relu_clamp) : sC[row][col];
+        output[std::size_t(start + msub * 16 + row) * out_cols + n0 + col] = v;
       }
     }
-  } else {
-    for (int idx = tid; idx < kTileM * kTileN; idx += kGemmThreads) {
-      const int row = idx / kTileN, col = idx % kTileN;
-      if (row >= count || n0 + col >= out_cols) continue;
-      const float v = IsUp ? relu2(sC[row][col], relu_clamp) : sC[row][col];
-      output[std::size_t(start + row) * out_cols + n0 + col] = v;
-    }
+    __syncthreads();
   }
 }
 #endif

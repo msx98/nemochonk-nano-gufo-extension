@@ -279,7 +279,7 @@ struct MtpSession::Impl {
   Buffer quant, q, k, v, mix, hidden, latent, route_logits, route_ids,
       route_weights, expert_result, routed, ik, iq, iw, scores, sorted, ids,
       sorted_ids, attn_scores, sort_work;
-  Buffer logits, lm_input, embed_remote;
+  Buffer logits, lm_input, embed_remote, argmax_scores, argmax_ids, argmax_token;
   Buffer b_embed, b_hnorm, b_concat, b_residual, b_x, b_k, b_v,
       b_ik, b_quant, b_xbf16, batch_embed_remote;
   std::size_t batch_cap{};
@@ -338,6 +338,12 @@ struct MtpSession::Impl {
       auto& lg = model.GpuFor(model.lm_device);
       logits = lg.Alloc(model.lm_rows * sizeof(float));
       lm_input = lg.Alloc(dim * sizeof(float));
+    }
+    {
+      auto& lg = model.GpuFor(model.lm_device);
+      argmax_scores = lg.Alloc(gpu::kArgmaxMaxBlocks*sizeof(float));
+      argmax_ids = lg.Alloc(gpu::kArgmaxMaxBlocks*sizeof(int));
+      argmax_token = lg.Alloc(sizeof(std::uint32_t));
     }
     if (model.embed_device == model.mtp_device) {
       embed_remote = {nullptr, 0};
@@ -655,16 +661,19 @@ struct MtpSession::Impl {
                {std::int64_t(model.lm_rows), std::int64_t(c.dim)});
       }
       const auto& lg = model.GpuFor(model.lm_device);
-      lg.Download(logits, MutableBytes(logits_host.data(),
-                                       logits_host.size() * sizeof(float)));
       std::uint32_t best_id = 0;
-      float best = -std::numeric_limits<float>::infinity();
-      for (std::size_t i = 0; i < logits_host.size(); ++i) {
-        const float v = logits_host[i];
-        if (v > best) {
-          best = v;
-          best_id = static_cast<std::uint32_t>(i);
+      if (want_logits) {
+        lg.Download(logits, MutableBytes(logits_host.data(),
+                                         logits_host.size() * sizeof(float)));
+        float best = -std::numeric_limits<float>::infinity();
+        for (std::size_t i=0;i<logits_host.size();++i) {
+          const float v=logits_host[i];
+          if(v>best) {best=v;best_id=static_cast<std::uint32_t>(i);}
         }
+      } else {
+        lg.Run(Op::kArgmax,{logits.ptr(),argmax_scores.ptr(),argmax_ids.ptr(),
+                           argmax_token.ptr()},{std::int64_t(model.lm_rows)});
+        lg.Download(argmax_token,MutableBytes(&best_id,sizeof(best_id)));
       }
       Require(best_id < model.embed_rows,
               "MTP draft token outside embedding table");

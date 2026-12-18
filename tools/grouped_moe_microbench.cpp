@@ -486,7 +486,7 @@ int main(int argc, char** argv) {
       TestCorrectness("realshape", 64, 10, 16, 768, 4096, "skewed", true, true, 23);
     }
     if (do_bench) {
-      for (int B : {1, 16, 64, 256}) BenchRealShape(B, 5);
+      for (int B : {1, 16, 64, 256, 512, 1024}) BenchRealShape(B, 5);
     }
     std::cout << "ALL GROUPED MOE MICROBENCH TESTS COMPLETED\n";
     CheckRuntime(RuntimeSynchronize(), "final sync");

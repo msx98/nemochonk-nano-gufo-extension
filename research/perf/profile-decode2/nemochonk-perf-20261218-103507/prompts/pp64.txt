@@ -1,0 +1,1 @@
+Virtual memory maps pages to physical frames using page tables. Virtual memory maps pages to physical frames using page tables. Virtual memory maps pages to physical frames using page tables. Virtual memory maps pages to physical frames using page tables. Virtual memory maps pages to physical frames using page tables. Virtual memory maps pages to physical frames using page

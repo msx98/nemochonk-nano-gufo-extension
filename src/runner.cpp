@@ -13,6 +13,8 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <chrono>
+#include <cstdio>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -873,9 +875,17 @@ class NemoRunner final : public gufo::ext::HipTextModelRunner {
             first_logits, first, sampler.config())};
     const std::size_t wanted =
         std::min<std::size_t>(draft_depth_, max_tokens - 1);
+    const bool profile = std::getenv("NEMOCHONK_PROFILE") != nullptr;
+    using ProfileClock = std::chrono::steady_clock;
+    const auto profile_start = ProfileClock::now();
+    const auto ms_since = [](ProfileClock::time_point start) {
+      return std::chrono::duration<double, std::milli>(
+          ProfileClock::now() - start).count();
+    };
     std::vector<std::uint32_t> drafts;
     if (wanted > 0)
       drafts = value.session().Draft(static_cast<std::uint32_t>(first), wanted);
+    const auto after_draft = ProfileClock::now();
     std::vector<std::uint32_t> candidates;
     candidates.reserve(1 + drafts.size());
     candidates.push_back(static_cast<std::uint32_t>(first));
@@ -884,6 +894,7 @@ class NemoRunner final : public gufo::ext::HipTextModelRunner {
       candidates.push_back(draft);
     }
     const auto batch = value.session().ForwardBatchAllLogits(candidates, true);
+    const auto after_verify = ProfileClock::now();
     const auto expected_logits = candidates.size() * kVocab;
     if (batch.logits.size() != expected_logits)
       throw std::runtime_error("nemochonk invalid draft logits");
@@ -915,6 +926,7 @@ class NemoRunner final : public gufo::ext::HipTextModelRunner {
       step.terminal_logprobs = gufo::sampling::CollectRequestedLogprobs(
           std::span<const float>(row, kVocab), draft, sampler.config());
     }
+    const auto after_select = ProfileClock::now();
     const auto keep = plan.keep;
     std::vector<float> final_logits(
         batch.logits.begin() + (keep - 1) * kVocab,
@@ -924,6 +936,18 @@ class NemoRunner final : public gufo::ext::HipTextModelRunner {
     step.draft_rounds = drafts.empty() ? 0 : 1;
     step.draft_tokens = drafts.size();
     step.draft_accepted_tokens = plan.accepted_drafts;
+    if (profile) {
+      std::fprintf(stderr,
+                   "NemoChonk decode profile mtp_round drafts=%zu candidates=%zu "
+                   "accepted=%zu keep=%zu draft_ms=%.3f verify_ms=%.3f "
+                   "select_ms=%.3f commit_ms=%.3f total_ms=%.3f\n",
+                   drafts.size(), candidates.size(), plan.accepted_drafts, keep,
+                   ms_since(profile_start),
+                   std::chrono::duration<double, std::milli>(after_verify - after_draft).count(),
+                   std::chrono::duration<double, std::milli>(after_select - after_verify).count(),
+                   ms_since(after_select), ms_since(profile_start));
+      std::fflush(stderr);
+    }
     return step;
   }
 

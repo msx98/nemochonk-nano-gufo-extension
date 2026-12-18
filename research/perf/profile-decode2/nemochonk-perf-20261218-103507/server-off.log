@@ -1,0 +1,130 @@
+2026-12-18 10:35:10 [INFO] [gpu] event=queue_budget kind=llm observed=0 budget=8 expected_max=3 cap=2
+2026-12-18 10:35:10 [WARN] [trace] event=trace_enabled path=/app/gufo/extensions/nemochonk/research/perf/profile-decode2/nemochonk-perf-20261218-103507/trace-off.jsonl content=prompts,generated_text,replies
+2026-12-18 10:35:10 [INFO] [loader] event=load_started kind=text artifact=/home/models/mistralai/NemoChonk-Nano-95B-A7B-Preview rss_mib=176 host_available_mib=51254
+NemoChonk forward: opening checkpoint
+NemoChonk forward: prefill chunk=1024 tokens
+NemoChonk forward: planning complete blocks=40 ROCm=42306 MiB CUDA=13070 MiB
+NemoChonk forward: kernel libraries loaded
+NemoChonk forward: dense backend ROCm=rocm:rocblas:bf16
+NemoChonk forward: dense backend CUDA=cuda:cublas:bf16
+NemoChonk residency: allocated ROCm=42306 MiB CUDA=13070 MiB tensors=58504
+NemoChonk residency: 2057/55376 MiB 438.0 MiB/s
+NemoChonk residency: 4096/55376 MiB 414.0 MiB/s
+NemoChonk residency: 6144/55376 MiB 414.5 MiB/s
+NemoChonk residency: 8192/55376 MiB 418.4 MiB/s
+NemoChonk residency: 10240/55376 MiB 420.2 MiB/s
+NemoChonk residency: 12288/55376 MiB 419.2 MiB/s
+NemoChonk residency: 14336/55376 MiB 422.2 MiB/s
+NemoChonk residency: 16384/55376 MiB 423.5 MiB/s
+NemoChonk residency: 18432/55376 MiB 424.9 MiB/s
+NemoChonk residency: 20481/55376 MiB 421.8 MiB/s
+NemoChonk residency: 22529/55376 MiB 419.4 MiB/s
+NemoChonk residency: 24577/55376 MiB 417.7 MiB/s
+NemoChonk residency: 26624/55376 MiB 417.8 MiB/s
+NemoChonk residency: 28672/55376 MiB 418.1 MiB/s
+NemoChonk residency: 30720/55376 MiB 420.9 MiB/s
+NemoChonk residency: 32768/55376 MiB 421.7 MiB/s
+NemoChonk residency: 34816/55376 MiB 422.2 MiB/s
+NemoChonk residency: 36864/55376 MiB 422.8 MiB/s
+NemoChonk residency: 38925/55376 MiB 422.9 MiB/s
+NemoChonk residency: 40961/55376 MiB 423.4 MiB/s
+NemoChonk residency: 43008/55376 MiB 421.8 MiB/s
+NemoChonk residency: 45056/55376 MiB 420.4 MiB/s
+NemoChonk residency: 47104/55376 MiB 418.2 MiB/s
+NemoChonk residency: 49152/55376 MiB 415.2 MiB/s
+NemoChonk residency: 51200/55376 MiB 414.5 MiB/s
+NemoChonk residency: 53248/55376 MiB 414.8 MiB/s
+NemoChonk residency: 55312/55376 MiB 413.8 MiB/s
+NemoChonk residency: uploaded 58066149822 bytes in 133.83 s
+NemoChonk forward: resident weights ready
+NemoChonk forward: prepacked MXFP8 BF16 matrices=104
+2026-12-18 10:37:31 [INFO] [loader] event=load_phase phase=sessions rss_mib=43150 host_available_mib=8760
+2026-12-18 10:37:31 [INFO] [cache] schema=component-cache-v1 event=configured sessions=1 snapshot_entries=128 capacity_bytes=0 staging_capacity_bytes=0 automatic_bytes=0 max_bytes=0 disk_capacity_bytes=0 disk_metadata_allowance_bytes=0 slot_pinned_bytes=0 owned_manifest_bytes=0 ram_cache=off disk_backing_bytes=0 borrowable_bytes=0 own_grant_bytes=0
+2026-12-18 10:37:31 [INFO] [loader] event=structured_output_prepared vocabulary_tokens=262144 prepare_ms=52.7 rss_delta_kib=0 rss_mib=43718 host_available_mib=8280
+2026-12-18 10:37:31 [INFO] [sampling] event=defaults thinking=auto temperature=0 top_k=0 top_p=1 min_p=0 min_keep=0 seed=-1 repeat_penalty=1 repeat_last_n=64 frequency_penalty=0 presence_penalty=0
+2026-12-18 10:37:31 [INFO] [loader] event=load_completed kind=text elapsed_ms=141466 monotonic_us=296247338246 model=NemoChonk-Nano sessions=1 context_tokens=131072 speculative=off draft_limit=7 disk_cache=off rss_mib=43718 host_available_mib=8280 gpu_device_used_mib=39519 gpu_device_total_mib=57344
+2026-12-18 10:37:31 [INFO] [server] event=listening monotonic_us=296247340476 address=http://127.0.0.1:18097 max_connections=16 max_body_bytes=8388608
+2026-12-18 10:37:37 [INFO] [http] request=r2 event=received method=POST path=/v1/completions body_bytes=503
+2026-12-18 10:37:37 [INFO] [cache] schema=component-cache-v1 event=acquire reuse=none selected_tokens=0 restored_bytes=0 remapped_bytes=0
+NemoChonk profile device=rocm label=prefill chunk=0 tokens=64 total_ms=691.715 read_write_ms=141.711 gdp_gemm_ms=216.993 sparse_mqa_ms=0.016 moe_route_ms=4.052 moe_dense_ms=60.878 moe_grouped_ms=236.044 gdp_conv_ms=3.749 gdp_norm_ms=1.073 gdp_recur_ms=10.851 gdp_gated_ms=0.384 sparse_proj_ms=15.223 sparse_index_ms=0.130 sparse_attn_ms=0.612
+NemoChonk profile device=cuda label=prefill chunk=0 tokens=64 total_ms=138.302 read_write_ms=0.528 gdp_gemm_ms=100.174 sparse_mqa_ms=0.002 moe_route_ms=0.144 moe_dense_ms=2.054 moe_grouped_ms=28.305 output_ms=4.802 gdp_conv_ms=0.654 gdp_norm_ms=0.181 gdp_recur_ms=0.884 gdp_gated_ms=0.052 sparse_proj_ms=0.414 sparse_index_ms=0.027 sparse_attn_ms=0.081
+NemoChonk profile chunk=0 tokens=64 chunk_wall_ms=690.616 tok_s=92.67
+2026-12-18 10:37:38 [INFO] [progress] request=1 phase=prefill tokens=64/64 percentage=100.0 chunk_tps=92.4 avg_tps=92.4
+NemoChonk decode profile advance position=64 ms=53.684
+2026-12-18 10:37:38 [INFO] [progress] request=1 phase=decode tokens=1/1 percentage=100.0 chunk_tps=18.6 avg_tps=18.6
+2026-12-18 10:37:38 [INFO] [http] request=r2 event=completed method=POST path=/v1/completions status=200 duration_ms=1173.8 outcome=completed prompt_tokens=64 prefill_tokens=64 generated_tokens=1 finish=length cache=miss cached_tokens=0 cache_restore_ms=0.0 queue_depth=1 resident_at_admission=1 queue_ms=256.9 shared_prefix_wait_ms=0.0 ttft_ms=949.5 prefill_tps=92.4 decode_tps=18.6 batch_width=1 plan=serial-c1 draft_accepted=0 draft_proposed=0 draft_rounds=0 cache_schema=component-cache-v1 cache_reuse=none cache_captures=0 cache_captured_capacity_bytes=0 cache_global_ledger_bytes=27385 cache_miss_reason=disabled common_prefix_tokens=0 nearest_checkpoint_tokens=0 rss_mib=43886 host_available_mib=7672
+2026-12-18 10:37:38 [INFO] [http] request=r3 event=received method=POST path=/v1/completions body_bytes=504
+2026-12-18 10:37:38 [INFO] [cache] schema=component-cache-v1 event=acquire reuse=none selected_tokens=0 restored_bytes=0 remapped_bytes=0
+NemoChonk profile device=rocm label=prefill chunk=0 tokens=64 total_ms=506.768 read_write_ms=58.481 gdp_gemm_ms=111.914 sparse_mqa_ms=0.016 moe_route_ms=4.210 moe_dense_ms=61.394 moe_grouped_ms=238.377 gdp_conv_ms=3.832 gdp_norm_ms=1.098 gdp_recur_ms=11.059 gdp_gated_ms=0.396 sparse_proj_ms=15.238 sparse_index_ms=0.133 sparse_attn_ms=0.620
+NemoChonk profile device=cuda label=prefill chunk=0 tokens=64 total_ms=33.458 read_write_ms=0.528 gdp_gemm_ms=2.149 sparse_mqa_ms=0.002 moe_route_ms=0.136 moe_dense_ms=1.607 moe_grouped_ms=21.720 output_ms=5.077 gdp_conv_ms=0.628 gdp_norm_ms=0.177 gdp_recur_ms=0.885 gdp_gated_ms=0.049 sparse_proj_ms=0.404 sparse_index_ms=0.019 sparse_attn_ms=0.076
+NemoChonk profile chunk=0 tokens=64 chunk_wall_ms=505.426 tok_s=126.63
+2026-12-18 10:37:39 [INFO] [progress] request=2 phase=prefill tokens=64/64 percentage=100.0 chunk_tps=126.1 avg_tps=126.1
+NemoChonk decode profile advance position=64 ms=53.095
+NemoChonk decode profile advance position=65 ms=53.637
+NemoChonk decode profile advance position=66 ms=54.741
+NemoChonk decode profile advance position=67 ms=53.892
+NemoChonk decode profile advance position=68 ms=53.806
+NemoChonk decode profile advance position=69 ms=53.641
+NemoChonk decode profile advance position=70 ms=53.331
+NemoChonk decode profile advance position=71 ms=53.901
+NemoChonk decode profile advance position=72 ms=53.653
+NemoChonk decode profile advance position=73 ms=54.012
+NemoChonk decode profile advance position=74 ms=53.931
+NemoChonk decode profile advance position=75 ms=53.667
+NemoChonk decode profile advance position=76 ms=53.382
+NemoChonk decode profile advance position=77 ms=64.398
+NemoChonk decode profile advance position=78 ms=53.416
+NemoChonk decode profile advance position=79 ms=53.731
+NemoChonk decode profile advance position=80 ms=60.507
+NemoChonk decode profile advance position=81 ms=55.550
+NemoChonk decode profile advance position=82 ms=56.482
+NemoChonk decode profile advance position=83 ms=53.563
+NemoChonk decode profile advance position=84 ms=55.524
+NemoChonk decode profile advance position=85 ms=53.889
+NemoChonk decode profile advance position=86 ms=53.974
+NemoChonk decode profile advance position=87 ms=54.493
+NemoChonk decode profile advance position=88 ms=53.962
+NemoChonk decode profile advance position=89 ms=53.749
+NemoChonk decode profile advance position=90 ms=54.196
+NemoChonk decode profile advance position=91 ms=53.728
+NemoChonk decode profile advance position=92 ms=53.971
+NemoChonk decode profile advance position=93 ms=56.116
+NemoChonk decode profile advance position=94 ms=54.137
+NemoChonk decode profile advance position=95 ms=53.959
+NemoChonk decode profile advance position=96 ms=54.143
+NemoChonk decode profile advance position=97 ms=56.044
+NemoChonk decode profile advance position=98 ms=53.494
+NemoChonk decode profile advance position=99 ms=53.969
+NemoChonk decode profile advance position=100 ms=54.228
+NemoChonk decode profile advance position=101 ms=53.885
+NemoChonk decode profile advance position=102 ms=54.091
+NemoChonk decode profile advance position=103 ms=55.149
+NemoChonk decode profile advance position=104 ms=59.529
+NemoChonk decode profile advance position=105 ms=53.957
+NemoChonk decode profile advance position=106 ms=54.322
+NemoChonk decode profile advance position=107 ms=53.615
+NemoChonk decode profile advance position=108 ms=54.022
+NemoChonk decode profile advance position=109 ms=55.894
+NemoChonk decode profile advance position=110 ms=58.042
+NemoChonk decode profile advance position=111 ms=53.782
+NemoChonk decode profile advance position=112 ms=54.300
+NemoChonk decode profile advance position=113 ms=55.713
+2026-12-18 10:37:42 [INFO] [progress] request=2 phase=decode tokens=50/64 percentage=78.1 chunk_tps=18.3 avg_tps=18.3
+NemoChonk decode profile advance position=114 ms=55.922
+NemoChonk decode profile advance position=115 ms=72.177
+NemoChonk decode profile advance position=116 ms=71.445
+NemoChonk decode profile advance position=117 ms=56.124
+NemoChonk decode profile advance position=118 ms=55.120
+NemoChonk decode profile advance position=119 ms=61.207
+NemoChonk decode profile advance position=120 ms=55.106
+NemoChonk decode profile advance position=121 ms=56.661
+NemoChonk decode profile advance position=122 ms=55.789
+NemoChonk decode profile advance position=123 ms=59.903
+NemoChonk decode profile advance position=124 ms=73.636
+NemoChonk decode profile advance position=125 ms=55.599
+NemoChonk decode profile advance position=126 ms=65.522
+NemoChonk decode profile advance position=127 ms=55.607
+2026-12-18 10:37:43 [INFO] [progress] request=2 phase=decode tokens=64/64 percentage=100.0 chunk_tps=16.5 avg_tps=17.8
+2026-12-18 10:37:43 [INFO] [http] request=r3 event=completed method=POST path=/v1/completions status=200 duration_ms=4522.3 outcome=completed prompt_tokens=64 prefill_tokens=64 generated_tokens=64 finish=length cache=miss cached_tokens=0 cache_restore_ms=0.0 queue_depth=1 resident_at_admission=1 queue_ms=259.9 shared_prefix_wait_ms=0.0 ttft_ms=767.6 prefill_tps=126.1 decode_tps=17.8 batch_width=1 plan=serial-c1 draft_accepted=0 draft_proposed=0 draft_rounds=0 cache_schema=component-cache-v1 cache_reuse=none cache_captures=0 cache_captured_capacity_bytes=0 cache_global_ledger_bytes=27889 cache_miss_reason=disabled common_prefix_tokens=0 nearest_checkpoint_tokens=0 rss_mib=43887 host_available_mib=7674
+2026-12-18 10:37:43 [INFO] [server] event=shutdown_requested signal=15
+2026-12-18 10:37:43 [INFO] [cache] schema=component-cache-v1 event=state_lending sheds=0

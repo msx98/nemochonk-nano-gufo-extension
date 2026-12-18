@@ -1,0 +1,688 @@
+{
+  "meta": {
+    "run_id": "nemochonk-perf-20261218-101225",
+    "started_at": "2026-12-18T10:12:28.782822+00:00",
+    "model": "/home/models/mistralai/NemoChonk-Nano-95B-A7B-Preview",
+    "binary": "/app/gufo/volumes/gufo-latest/build/release/gufo",
+    "runtime": "/app/gufo/gufo-runtime.sh",
+    "git_revision": "6994edcb646d8fcc2752e15faf46b66622d03830",
+    "pp_sizes": [
+      2048
+    ],
+    "decode_tokens": 1,
+    "pp_reps": 1,
+    "decode_reps": 1,
+    "sampling": {
+      "temperature": 0,
+      "seed": 42,
+      "cache_prompt": false
+    },
+    "cache_flags": [
+      "--cache-ram-bytes off",
+      "--cache-disk-bytes 0"
+    ],
+    "prefill_batch": "1024",
+    "gpu_start": {
+      "mono_s": 294744.237591927,
+      "utc": "2026-12-18T10:12:28.782849+00:00",
+      "amd_sysfs": {
+        "/sys/class/drm/card0/device/mem_info_gtt_total": 60129542144,
+        "/sys/class/drm/card0/device/mem_info_gtt_used": 19419136,
+        "/sys/class/drm/card0/device/mem_info_preempt_used": 0,
+        "/sys/class/drm/card0/device/mem_info_vis_vram_total": 536870912,
+        "/sys/class/drm/card0/device/mem_info_vis_vram_used": 154906624,
+        "/sys/class/drm/card0/device/mem_info_vram_total": 536870912,
+        "/sys/class/drm/card0/device/mem_info_vram_used": 154906624
+      },
+      "cuda": {
+        "gpus": "0, NVIDIA GeForce RTX 4070 Ti SUPER, 2, 16376, 0",
+        "compute_apps": ""
+      },
+      "rocm_smi": {
+        "card0": {
+          "VRAM Total Memory (B)": "536870912",
+          "VRAM Total Used Memory (B)": "154906624"
+        }
+      }
+    }
+  },
+  "modes": {
+    "off": {
+      "spec": "off",
+      "argv": [
+        "/app/gufo/gufo-runtime.sh",
+        "serve",
+        "llm",
+        "-m",
+        "/home/models/mistralai/NemoChonk-Nano-95B-A7B-Preview",
+        "-c",
+        "131072",
+        "-p",
+        "18097",
+        "-j",
+        "1",
+        "--served-model-name",
+        "NemoChonk-Nano",
+        "--cache-ram-bytes",
+        "off",
+        "--cache-disk-bytes",
+        "0",
+        "--log-progress",
+        "--trace",
+        "/app/gufo/extensions/nemochonk/research/perf/profile-baseline/nemochonk-perf-20261218-101225/trace-off.jsonl",
+        "--speculative",
+        "off"
+      ],
+      "started_at": "2026-12-18T10:12:28.868593+00:00",
+      "cases": {
+        "prefill": {
+          "2048": [
+            {
+              "turn": 0,
+              "monotonic_s": 294891.541456846,
+              "elapsed_s": 13.437428301025648,
+              "http_status": 200,
+              "body": {
+                "model": "NemoChonk-Nano",
+                "max_tokens": 1,
+                "temperature": 0,
+                "seed": 42,
+                "stream": false,
+                "cache_prompt": false
+              },
+              "prompt_sha256": "2222aff9ad1741d354a56011fdfd53e02e76cbdea161ebbecc182d2eb7c6f3ae",
+              "prompt_chars": 11918,
+              "response": {
+                "id": "cmpl-fizghyy03912",
+                "object": "text_completion",
+                "created": 1797588896,
+                "model": "NemoChonk-Nano",
+                "choices": [
+                  {
+                    "text": " maps",
+                    "index": 0,
+                    "logprobs": null,
+                    "finish_reason": "length"
+                  }
+                ],
+                "usage": {
+                  "prompt_tokens": 2048,
+                  "completion_tokens": 1,
+                  "total_tokens": 2049,
+                  "prompt_tokens_details": {
+                    "cached_tokens": 0
+                  },
+                  "cached_tokens": 0,
+                  "prompt_tokens_per_second": 160.59751483527796,
+                  "completion_tokens_per_second": 8.883552992654467,
+                  "draft_tokens": 0,
+                  "draft_tokens_accepted": 0
+                },
+                "timings": {
+                  "prompt_n": 2048,
+                  "prompt_ms": 12752.376661,
+                  "prompt_per_token_ms": 6.226746416503906,
+                  "prompt_per_second": 160.59751483527796,
+                  "predicted_n": 1,
+                  "predicted_ms": 112.567573,
+                  "predicted_per_token_ms": 112.567573,
+                  "predicted_per_second": 8.883552992654465,
+                  "cache_n": 0,
+                  "cache_restore_ms": 0,
+                  "cache_snapshot_ms": 0,
+                  "cache_disk_enqueue_ms": 0,
+                  "draft_rounds": 0,
+                  "draft_n": 0,
+                  "draft_n_accepted": 0,
+                  "component_cache": {
+                    "schema": "component-cache-v1",
+                    "reuse": "none",
+                    "selection_reason": 4,
+                    "deepest_live_tokens": 0,
+                    "deepest_ram_tokens": 0,
+                    "deepest_disk_tokens": 0,
+                    "selected_tokens": 0,
+                    "restored_bytes": 0,
+                    "remapped_bytes": 0,
+                    "prefilled_tokens": 2048,
+                    "captures": 0,
+                    "captured_capacity_bytes": 0,
+                    "borrowed_capacity_bytes": 0,
+                    "copied_payload_bytes": 0,
+                    "shared_payload_bytes": 0,
+                    "captured_checkpoint_ids": [],
+                    "global_spill": {
+                      "idle_bytes": 0,
+                      "foreground_bytes": 0,
+                      "idle_copy_ms": 0,
+                      "foreground_copy_ms": 0,
+                      "stream_wait_ms": 0,
+                      "residual_wait_ms": 0.00402,
+                      "reassignments": 1,
+                      "idle_failures": 0
+                    },
+                    "global_ledger_bytes": 43257,
+                    "global_ram_bytes": 43257,
+                    "global_peak_ledger_bytes": 43257,
+                    "global_peak_ram_bytes": 43257,
+                    "global_persistence_pinned_bytes": 0,
+                    "global_peak_persistence_pinned_bytes": 0,
+                    "global_categories": {
+                      "backing_free": {
+                        "bytes": 0,
+                        "reserved_bytes": 0,
+                        "peak_bytes": 0
+                      },
+                      "backing_assigned": {
+                        "bytes": 0,
+                        "reserved_bytes": 0,
+                        "peak_bytes": 0
+                      },
+                      "backing_materialized": {
+                        "bytes": 0,
+                        "reserved_bytes": 0,
+                        "peak_bytes": 0
+                      },
+                      "private_state": {
+                        "bytes": 0,
+                        "reserved_bytes": 0,
+                        "peak_bytes": 0
+                      },
+                      "private_tail": {
+                        "bytes": 0,
+                        "reserved_bytes": 0,
+                        "peak_bytes": 0
+                      },
+                      "metadata": {
+                        "bytes": 43257,
+                        "reserved_bytes": 0,
+                        "peak_bytes": 43257
+                      },
+                      "transfer_staging": {
+                        "bytes": 0,
+                        "reserved_bytes": 0,
+                        "peak_bytes": 0
+                      }
+                    }
+                  }
+                },
+                "cache_persist": true
+              },
+              "usage": {
+                "prompt_tokens": 2048,
+                "completion_tokens": 1,
+                "total_tokens": 2049,
+                "prompt_tokens_details": {
+                  "cached_tokens": 0
+                },
+                "cached_tokens": 0,
+                "prompt_tokens_per_second": 160.59751483527796,
+                "completion_tokens_per_second": 8.883552992654467,
+                "draft_tokens": 0,
+                "draft_tokens_accepted": 0
+              },
+              "timings": {
+                "prompt_n": 2048,
+                "prompt_ms": 12752.376661,
+                "prompt_per_token_ms": 6.226746416503906,
+                "prompt_per_second": 160.59751483527796,
+                "predicted_n": 1,
+                "predicted_ms": 112.567573,
+                "predicted_per_token_ms": 112.567573,
+                "predicted_per_second": 8.883552992654465,
+                "cache_n": 0,
+                "cache_restore_ms": 0,
+                "cache_snapshot_ms": 0,
+                "cache_disk_enqueue_ms": 0,
+                "draft_rounds": 0,
+                "draft_n": 0,
+                "draft_n_accepted": 0,
+                "component_cache": {
+                  "schema": "component-cache-v1",
+                  "reuse": "none",
+                  "selection_reason": 4,
+                  "deepest_live_tokens": 0,
+                  "deepest_ram_tokens": 0,
+                  "deepest_disk_tokens": 0,
+                  "selected_tokens": 0,
+                  "restored_bytes": 0,
+                  "remapped_bytes": 0,
+                  "prefilled_tokens": 2048,
+                  "captures": 0,
+                  "captured_capacity_bytes": 0,
+                  "borrowed_capacity_bytes": 0,
+                  "copied_payload_bytes": 0,
+                  "shared_payload_bytes": 0,
+                  "captured_checkpoint_ids": [],
+                  "global_spill": {
+                    "idle_bytes": 0,
+                    "foreground_bytes": 0,
+                    "idle_copy_ms": 0,
+                    "foreground_copy_ms": 0,
+                    "stream_wait_ms": 0,
+                    "residual_wait_ms": 0.00402,
+                    "reassignments": 1,
+                    "idle_failures": 0
+                  },
+                  "global_ledger_bytes": 43257,
+                  "global_ram_bytes": 43257,
+                  "global_peak_ledger_bytes": 43257,
+                  "global_peak_ram_bytes": 43257,
+                  "global_persistence_pinned_bytes": 0,
+                  "global_peak_persistence_pinned_bytes": 0,
+                  "global_categories": {
+                    "backing_free": {
+                      "bytes": 0,
+                      "reserved_bytes": 0,
+                      "peak_bytes": 0
+                    },
+                    "backing_assigned": {
+                      "bytes": 0,
+                      "reserved_bytes": 0,
+                      "peak_bytes": 0
+                    },
+                    "backing_materialized": {
+                      "bytes": 0,
+                      "reserved_bytes": 0,
+                      "peak_bytes": 0
+                    },
+                    "private_state": {
+                      "bytes": 0,
+                      "reserved_bytes": 0,
+                      "peak_bytes": 0
+                    },
+                    "private_tail": {
+                      "bytes": 0,
+                      "reserved_bytes": 0,
+                      "peak_bytes": 0
+                    },
+                    "metadata": {
+                      "bytes": 43257,
+                      "reserved_bytes": 0,
+                      "peak_bytes": 43257
+                    },
+                    "transfer_staging": {
+                      "bytes": 0,
+                      "reserved_bytes": 0,
+                      "peak_bytes": 0
+                    }
+                  }
+                }
+              },
+              "output_text": " maps",
+              "io_before": {
+                "rchar": 58111836115,
+                "wchar": 341489,
+                "syscr": 59365,
+                "syscw": 577,
+                "read_bytes": 58082643968,
+                "write_bytes": 393216,
+                "cancelled_write_bytes": 274432
+              },
+              "io_after": {
+                "rchar": 58117856035,
+                "wchar": 375659,
+                "syscr": 59533,
+                "syscw": 770,
+                "read_bytes": 58097315840,
+                "write_bytes": 425984,
+                "cancelled_write_bytes": 274432
+              },
+              "disk_io_delta": {
+                "rchar": 6019920,
+                "read_bytes": 14671872
+              },
+              "derived": {
+                "prefill_tok_s": 160.59751483527796,
+                "decode_tok_s": 8.883552992654465,
+                "prompt_tokens_per_second_reported": 160.59751483527796,
+                "completion_tokens_per_second_reported": 8.883552992654467,
+                "cache_n": 0,
+                "generated": 1,
+                "draft_n": 0,
+                "draft_accepted": 0,
+                "draft_rounds": 0
+              }
+            }
+          ]
+        },
+        "decode": [
+          {
+            "turn": 1,
+            "monotonic_s": 294904.97910966,
+            "elapsed_s": 13.239159219956491,
+            "http_status": 200,
+            "body": {
+              "model": "NemoChonk-Nano",
+              "max_tokens": 1,
+              "temperature": 0,
+              "seed": 42,
+              "stream": false,
+              "cache_prompt": false
+            },
+            "prompt_sha256": "2222aff9ad1741d354a56011fdfd53e02e76cbdea161ebbecc182d2eb7c6f3ae",
+            "prompt_chars": 11918,
+            "response": {
+              "id": "cmpl-ukxkleonc1cs",
+              "object": "text_completion",
+              "created": 1797588909,
+              "model": "NemoChonk-Nano",
+              "choices": [
+                {
+                  "text": " maps",
+                  "index": 0,
+                  "logprobs": null,
+                  "finish_reason": "length"
+                }
+              ],
+              "usage": {
+                "prompt_tokens": 2048,
+                "completion_tokens": 1,
+                "total_tokens": 2049,
+                "prompt_tokens_details": {
+                  "cached_tokens": 0
+                },
+                "cached_tokens": 0,
+                "prompt_tokens_per_second": 162.9491689256501,
+                "completion_tokens_per_second": 8.880435424799314,
+                "draft_tokens": 0,
+                "draft_tokens_accepted": 0
+              },
+              "timings": {
+                "prompt_n": 2048,
+                "prompt_ms": 12568.336577,
+                "prompt_per_token_ms": 6.136883094238281,
+                "prompt_per_second": 162.9491689256501,
+                "predicted_n": 1,
+                "predicted_ms": 112.607091,
+                "predicted_per_token_ms": 112.607091,
+                "predicted_per_second": 8.880435424799314,
+                "cache_n": 0,
+                "cache_restore_ms": 0,
+                "cache_snapshot_ms": 0,
+                "cache_disk_enqueue_ms": 0,
+                "draft_rounds": 0,
+                "draft_n": 0,
+                "draft_n_accepted": 0,
+                "component_cache": {
+                  "schema": "component-cache-v1",
+                  "reuse": "none",
+                  "selection_reason": 4,
+                  "deepest_live_tokens": 0,
+                  "deepest_ram_tokens": 0,
+                  "deepest_disk_tokens": 0,
+                  "selected_tokens": 0,
+                  "restored_bytes": 0,
+                  "remapped_bytes": 0,
+                  "prefilled_tokens": 2048,
+                  "captures": 0,
+                  "captured_capacity_bytes": 0,
+                  "borrowed_capacity_bytes": 0,
+                  "copied_payload_bytes": 0,
+                  "shared_payload_bytes": 0,
+                  "captured_checkpoint_ids": [],
+                  "global_spill": {
+                    "idle_bytes": 0,
+                    "foreground_bytes": 0,
+                    "idle_copy_ms": 0,
+                    "foreground_copy_ms": 0,
+                    "stream_wait_ms": 0,
+                    "residual_wait_ms": 0.00563,
+                    "reassignments": 2,
+                    "idle_failures": 0
+                  },
+                  "global_ledger_bytes": 43257,
+                  "global_ram_bytes": 43257,
+                  "global_peak_ledger_bytes": 43257,
+                  "global_peak_ram_bytes": 43257,
+                  "global_persistence_pinned_bytes": 0,
+                  "global_peak_persistence_pinned_bytes": 0,
+                  "global_categories": {
+                    "backing_free": {
+                      "bytes": 0,
+                      "reserved_bytes": 0,
+                      "peak_bytes": 0
+                    },
+                    "backing_assigned": {
+                      "bytes": 0,
+                      "reserved_bytes": 0,
+                      "peak_bytes": 0
+                    },
+                    "backing_materialized": {
+                      "bytes": 0,
+                      "reserved_bytes": 0,
+                      "peak_bytes": 0
+                    },
+                    "private_state": {
+                      "bytes": 0,
+                      "reserved_bytes": 0,
+                      "peak_bytes": 0
+                    },
+                    "private_tail": {
+                      "bytes": 0,
+                      "reserved_bytes": 0,
+                      "peak_bytes": 0
+                    },
+                    "metadata": {
+                      "bytes": 43257,
+                      "reserved_bytes": 0,
+                      "peak_bytes": 43257
+                    },
+                    "transfer_staging": {
+                      "bytes": 0,
+                      "reserved_bytes": 0,
+                      "peak_bytes": 0
+                    }
+                  }
+                }
+              },
+              "cache_persist": true
+            },
+            "usage": {
+              "prompt_tokens": 2048,
+              "completion_tokens": 1,
+              "total_tokens": 2049,
+              "prompt_tokens_details": {
+                "cached_tokens": 0
+              },
+              "cached_tokens": 0,
+              "prompt_tokens_per_second": 162.9491689256501,
+              "completion_tokens_per_second": 8.880435424799314,
+              "draft_tokens": 0,
+              "draft_tokens_accepted": 0
+            },
+            "timings": {
+              "prompt_n": 2048,
+              "prompt_ms": 12568.336577,
+              "prompt_per_token_ms": 6.136883094238281,
+              "prompt_per_second": 162.9491689256501,
+              "predicted_n": 1,
+              "predicted_ms": 112.607091,
+              "predicted_per_token_ms": 112.607091,
+              "predicted_per_second": 8.880435424799314,
+              "cache_n": 0,
+              "cache_restore_ms": 0,
+              "cache_snapshot_ms": 0,
+              "cache_disk_enqueue_ms": 0,
+              "draft_rounds": 0,
+              "draft_n": 0,
+              "draft_n_accepted": 0,
+              "component_cache": {
+                "schema": "component-cache-v1",
+                "reuse": "none",
+                "selection_reason": 4,
+                "deepest_live_tokens": 0,
+                "deepest_ram_tokens": 0,
+                "deepest_disk_tokens": 0,
+                "selected_tokens": 0,
+                "restored_bytes": 0,
+                "remapped_bytes": 0,
+                "prefilled_tokens": 2048,
+                "captures": 0,
+                "captured_capacity_bytes": 0,
+                "borrowed_capacity_bytes": 0,
+                "copied_payload_bytes": 0,
+                "shared_payload_bytes": 0,
+                "captured_checkpoint_ids": [],
+                "global_spill": {
+                  "idle_bytes": 0,
+                  "foreground_bytes": 0,
+                  "idle_copy_ms": 0,
+                  "foreground_copy_ms": 0,
+                  "stream_wait_ms": 0,
+                  "residual_wait_ms": 0.00563,
+                  "reassignments": 2,
+                  "idle_failures": 0
+                },
+                "global_ledger_bytes": 43257,
+                "global_ram_bytes": 43257,
+                "global_peak_ledger_bytes": 43257,
+                "global_peak_ram_bytes": 43257,
+                "global_persistence_pinned_bytes": 0,
+                "global_peak_persistence_pinned_bytes": 0,
+                "global_categories": {
+                  "backing_free": {
+                    "bytes": 0,
+                    "reserved_bytes": 0,
+                    "peak_bytes": 0
+                  },
+                  "backing_assigned": {
+                    "bytes": 0,
+                    "reserved_bytes": 0,
+                    "peak_bytes": 0
+                  },
+                  "backing_materialized": {
+                    "bytes": 0,
+                    "reserved_bytes": 0,
+                    "peak_bytes": 0
+                  },
+                  "private_state": {
+                    "bytes": 0,
+                    "reserved_bytes": 0,
+                    "peak_bytes": 0
+                  },
+                  "private_tail": {
+                    "bytes": 0,
+                    "reserved_bytes": 0,
+                    "peak_bytes": 0
+                  },
+                  "metadata": {
+                    "bytes": 43257,
+                    "reserved_bytes": 0,
+                    "peak_bytes": 43257
+                  },
+                  "transfer_staging": {
+                    "bytes": 0,
+                    "reserved_bytes": 0,
+                    "peak_bytes": 0
+                  }
+                }
+              }
+            },
+            "output_text": " maps",
+            "io_before": {
+              "rchar": 58117856035,
+              "wchar": 375659,
+              "syscr": 59533,
+              "syscw": 770,
+              "read_bytes": 58097315840,
+              "write_bytes": 425984,
+              "cancelled_write_bytes": 274432
+            },
+            "io_after": {
+              "rchar": 58117862380,
+              "wchar": 409793,
+              "syscr": 59545,
+              "syscw": 954,
+              "read_bytes": 58097315840,
+              "write_bytes": 458752,
+              "cancelled_write_bytes": 274432
+            },
+            "disk_io_delta": {
+              "rchar": 6345,
+              "read_bytes": 0
+            },
+            "derived": {
+              "prefill_tok_s": 162.9491689256501,
+              "decode_tok_s": 8.880435424799314,
+              "prompt_tokens_per_second_reported": 162.9491689256501,
+              "completion_tokens_per_second_reported": 8.880435424799314,
+              "cache_n": 0,
+              "generated": 1,
+              "draft_n": 0,
+              "draft_accepted": 0,
+              "draft_rounds": 0
+            }
+          }
+        ]
+      },
+      "load_s": 142.10983453900553,
+      "residency": {
+        "rocm_mib": 42306.0,
+        "cuda_mib": 13070.0,
+        "tensors": 58504
+      },
+      "checkpoint_maps_after_load": 0,
+      "gpu_after_load": {
+        "mono_s": 294891.43487004,
+        "utc": "2026-12-18T10:14:55.980129+00:00",
+        "amd_sysfs": {
+          "/sys/class/drm/card0/device/mem_info_gtt_total": 60129542144,
+          "/sys/class/drm/card0/device/mem_info_gtt_used": 175267840,
+          "/sys/class/drm/card0/device/mem_info_preempt_used": 44949458944,
+          "/sys/class/drm/card0/device/mem_info_vis_vram_total": 536870912,
+          "/sys/class/drm/card0/device/mem_info_vis_vram_used": 243040256,
+          "/sys/class/drm/card0/device/mem_info_vram_total": 536870912,
+          "/sys/class/drm/card0/device/mem_info_vram_used": 243040256
+        },
+        "cuda": {
+          "gpus": "0, NVIDIA GeForce RTX 4070 Ti SUPER, 13306, 16376, 0",
+          "compute_apps": "159990, /app/gufo/volumes/gufo-latest/build/release/gufo, 13296"
+        },
+        "rocm_smi": {
+          "card0": {
+            "VRAM Total Memory (B)": "536870912",
+            "VRAM Total Used Memory (B)": "243040256"
+          }
+        }
+      },
+      "gpu_after_requests": {
+        "mono_s": 294918.218436565,
+        "utc": "2026-12-18T10:15:22.763696+00:00",
+        "amd_sysfs": {
+          "/sys/class/drm/card0/device/mem_info_gtt_total": 60129542144,
+          "/sys/class/drm/card0/device/mem_info_gtt_used": 209313792,
+          "/sys/class/drm/card0/device/mem_info_preempt_used": 44949950464,
+          "/sys/class/drm/card0/device/mem_info_vis_vram_total": 536870912,
+          "/sys/class/drm/card0/device/mem_info_vis_vram_used": 243171328,
+          "/sys/class/drm/card0/device/mem_info_vram_total": 536870912,
+          "/sys/class/drm/card0/device/mem_info_vram_used": 243171328
+        },
+        "cuda": {
+          "gpus": "0, NVIDIA GeForce RTX 4070 Ti SUPER, 13318, 16376, 0",
+          "compute_apps": "159990, /app/gufo/volumes/gufo-latest/build/release/gufo, 13308"
+        },
+        "rocm_smi": {
+          "card0": {
+            "VRAM Total Memory (B)": "536870912",
+            "VRAM Total Used Memory (B)": "243171328"
+          }
+        }
+      },
+      "finished_at": "2026-12-18T10:15:22.864754+00:00"
+    }
+  },
+  "finished_at": "2026-12-18T10:15:26.286308+00:00",
+  "checks": {
+    "off_pp2048_tok_s_median": 160.59751483527796,
+    "off_pp2048_cache_n_max": 0,
+    "off_decode_tok_s_median": 8.880435424799314,
+    "off_decode_min_generated": 1,
+    "off_decode_ge_128": false,
+    "off_disk_rchar_max_delta": 6019920,
+    "target_pp2048_ge_100": true,
+    "target_pp2048_ge_200": false,
+    "target_tg_ge_10": false,
+    "target_tg_ge_15": false
+  }
+}
