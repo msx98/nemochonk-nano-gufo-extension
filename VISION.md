@@ -137,3 +137,32 @@ Limitations: rocbox's host Python lacks torch/transformers/Pillow/cv2, so
 preprocessing was verified against the reference source algorithms (dimensions,
 normalization, interpolation) rather than a numerical cv2/Pillow diff, and the
 GPU kernel output was not compared with a full PyTorch vision forward.
+
+## Serving progress and disk continuations
+
+Streaming requests with `return_progress=true` publish named vision load
+(bytes), workspace (bytes), patch embedding, encoder layers, projection and
+conditional unload stages. The subsequent ordinary `prompt_progress` frames
+resume at the current token frontier and advance after every completed
+language-model prefill batch (including batches within an atomic image span).
+The stage counters never count towards the prompt's token counters.
+
+The continuation identity is SHA-256 over the ordered image positions, token
+counts and decoded RGB pixel digests. It is cumulative at image boundaries;
+token equality alone cannot identify two same-grid images. Retain the
+checkpoint immediately after the last complete image independently of the
+text following it. The Nano profile uses disk-only checkpoint backing:
+private snapshots are about 811 MB and a 1 GiB RAM backing cannot hold both
+the old and new snapshots. Inline disk capture reads bounded pieces directly
+from the state buffers, without allocating a second full snapshot. An active
+session still retains its live state.
+
+To exercise the live multimodal path on a single-session disk-only server:
+
+```sh
+python3 tools/vision_cache_sse_test.py /path/to/large-square-image.webp --url http://127.0.0.1:8080/v1/chat/completions
+```
+
+The test displaces the live session, changes the text after the original image
+and requires a disk hit without vision processing, then changes the pixels
+without changing the image grid and requires invalidation.
