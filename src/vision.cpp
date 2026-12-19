@@ -7,6 +7,7 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <future>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -279,10 +280,20 @@ struct VisionTower::Impl {
   std::size_t loaded_bytes{};
   DeviceAllocator allocator;
   std::shared_ptr<void> weights;
-  std::unordered_map<std::string, WeightRef> refs;
+  using WeightRefs = std::unordered_map<std::string, WeightRef>;
+  WeightRefs refs;
   std::unique_ptr<Kernels> kernels;
   std::shared_ptr<void> workspace;
   std::size_t workspace_bytes{};
+  struct Item {
+    std::string name;
+    const TensorView* view;
+    std::size_t offset;
+  };
+  std::unique_ptr<Checkpoint> stream_checkpoint;
+  std::vector<std::vector<Item>> stream_groups;
+  std::vector<std::uint8_t> stream_staging;
+  std::size_t stream_slot_bytes{};
 
   explicit Impl(VisionOptions opt) : options(std::move(opt)) {}
 
@@ -299,20 +310,66 @@ struct VisionTower::Impl {
     return it->second.ptr;
   }
 
+  WeightRefs UploadGroup(const Checkpoint& checkpoint, const std::vector<Item>& items,
+                         const std::shared_ptr<void>& allocation, std::vector<std::uint8_t>& staging,
+                         const VisionProgress& progress = {}, std::size_t total = 0,
+                         std::size_t slot_offset = 0) {
+    WeightRefs uploaded;
+    uploaded.reserve(items.size());
+    const auto base = reinterpret_cast<std::uintptr_t>(allocation.get()) + slot_offset;
+    std::size_t reported = 0;
+    if (progress) progress("vision_load", 0, total);
+    for (const auto& item : items) {
+      staging.resize(static_cast<std::size_t>(item.view->size_bytes));
+      checkpoint.Read(*item.view, 0, staging);
+      allocator.upload(allocation.get(), slot_offset + item.offset, staging);
+      const auto done = item.offset + AlignBytes(item.view->size_bytes);
+      if (progress && done < total && done - reported >= (64u << 20)) {
+        progress("vision_load", done, total);
+        reported = done;
+      }
+      uploaded.emplace(item.name, WeightRef{reinterpret_cast<void*>(base + item.offset),
+                                           static_cast<std::size_t>(item.view->size_bytes)});
+    }
+    if (progress) progress("vision_load", total, total);
+    return uploaded;
+  }
+
+  // Alternate two slots: loading the next group never overwrites weights
+  // referenced by the running kernels. The host joins at a layer boundary.
+  WeightRefs ReadGroup(std::size_t group, const VisionProgress& progress = {}) {
+    const auto& items = stream_groups.at(group);
+    const auto& last = items.back();
+    const auto total = last.offset + AlignBytes(last.view->size_bytes);
+    return UploadGroup(*stream_checkpoint, items, weights, stream_staging, progress, total,
+                       (group % 2) * stream_slot_bytes);
+  }
+
   void LoadLocked(const VisionProgress& progress = {}) {
     if (loaded) return;
     const char* leaf = options.device == Device::kRocm ? "libnemochonk_vision_hip.so"
                                                        : "libnemochonk_vision_cuda.so";
-    Checkpoint checkpoint(options.checkpoint);
-    std::vector<std::pair<std::string, const TensorView*>> expected;
+    auto checkpoint = std::make_unique<Checkpoint>(options.checkpoint);
+    std::vector<std::vector<Item>> groups(1);
+    std::size_t total = 0;
+    std::size_t max_group_bytes = 0;
+    std::size_t cursor = 0;
+    auto next_group = [&] {
+      max_group_bytes = std::max(max_group_bytes, cursor);
+      if (options.stream_weights) cursor = 0;
+      groups.emplace_back();
+    };
     auto expect = [&](std::string name, std::initializer_list<std::uint64_t> shape) {
-      const auto& view = checkpoint.At(name);
+      const auto& view = checkpoint->At(name);
       Require(ShapeIs(view, shape), "unexpected dtype/shape for " + name);
-      expected.emplace_back(std::move(name), &view);
+      groups.back().push_back({std::move(name), &view, cursor});
+      cursor += AlignBytes(view.size_bytes);
+      total += AlignBytes(view.size_bytes);
     };
     expect("vision_encoder.patch_conv.weight", {2048, 3, 14, 14});
     expect("vision_encoder.ln_pre.weight", {2048});
     for (int layer = 0; layer < VisionSpec::kLayers; ++layer) {
+      next_group();
       const std::string p = "vision_encoder.transformer.layers." + std::to_string(layer) + ".";
       expect(p + "attention.wq.weight", {2048, 2048});
       expect(p + "attention.wk.weight", {2048, 2048});
@@ -324,62 +381,49 @@ struct VisionTower::Impl {
       expect(p + "feed_forward.w2.weight", {2048, 6144});
       expect(p + "ffn_norm.weight", {2048});
     }
+    next_group();
     expect("pre_mm_projector_norm.weight", {2048});
     expect("patch_merger.merging_layer.weight", {2048, 8192});
     expect("vision_language_adapter.w_in.weight", {3072, 2048});
     expect("vision_language_adapter.w_out.weight", {3072, 3072});
 
-    struct Item {
-      std::string name;
-      const TensorView* view;
-      std::size_t offset;
-    };
-    std::vector<Item> items;
-    items.reserve(expected.size());
-    std::size_t total = 0;
-    for (const auto& [name, view] : expected) {
-      items.push_back({name, view, total});
-      total += AlignBytes(view->size_bytes);
-    }
+    max_group_bytes = std::max(max_group_bytes, cursor);
+    const auto allocation_bytes = options.stream_weights ? 2 * max_group_bytes : total;
     if (options.device == Device::kRocm) {
       allocator = MakeRocmAllocator(options.ordinal, options.rocm_placement);
     } else {
       allocator = MakeCudaAllocator(options.ordinal);
     }
     Require(bool(allocator.allocate) && bool(allocator.upload), "allocator unavailable");
-    if (progress) progress("vision_load", 0, total);
-    auto allocation = allocator.allocate(total);
+    if (!options.stream_weights && progress) progress("vision_load", 0, total);
+    auto allocation = allocator.allocate(allocation_bytes);
     Require(bool(allocation), "vision weight allocation failed");
-    std::unordered_map<std::string, WeightRef> loaded_refs;
-    loaded_refs.reserve(items.size());
-    std::vector<std::uint8_t> staging;
-    const auto base = reinterpret_cast<std::uintptr_t>(allocation.get());
-    std::size_t reported = 0;
-    for (const auto& item : items) {
-      staging.resize(static_cast<std::size_t>(item.view->size_bytes));
-      checkpoint.Read(*item.view, 0, staging);
-      allocator.upload(allocation.get(), item.offset, staging);
-      const auto done = item.offset + AlignBytes(item.view->size_bytes);
-      if (progress && done < total && done - reported >= (64u << 20)) {
-        progress("vision_load", done, total);
-        reported = done;
-      }
-      loaded_refs.emplace(item.name, WeightRef{reinterpret_cast<void*>(base + item.offset),
-                                               static_cast<std::size_t>(item.view->size_bytes)});
-    }
     auto new_kernels = std::make_unique<Kernels>(options.kernel_directory / leaf);
+    refs.clear();
+    if (options.stream_weights) {
+      stream_checkpoint = std::move(checkpoint);
+      stream_groups = std::move(groups);
+      stream_slot_bytes = max_group_bytes;
+    } else {
+      std::vector<Item> items;
+      for (const auto& group : groups) items.insert(items.end(), group.begin(), group.end());
+      std::vector<std::uint8_t> staging;
+      refs = UploadGroup(*checkpoint, items, allocation, staging, progress, total);
+    }
     weights = std::move(allocation);
-    refs = std::move(loaded_refs);
     kernels = std::move(new_kernels);
-    loaded_bytes = total;
+    loaded_bytes = allocation_bytes;
     loaded = true;
-    if (progress) progress("vision_load", total, total);
   }
 
   void UnloadLocked() {
     kernels.reset();
     weights.reset();
     refs.clear();
+    stream_groups.clear();
+    stream_checkpoint.reset();
+    std::vector<std::uint8_t>().swap(stream_staging);
+    stream_slot_bytes = 0;
     workspace.reset();
     workspace_bytes = 0;
     loaded_bytes = 0;
@@ -413,6 +457,15 @@ struct VisionTower::Impl {
                          reinterpret_cast<const std::uint8_t*>(image.pixels.data()),
                          image.pixels.size() * sizeof(float)));
     if (progress) progress("vision_workspace", plan.bytes, plan.bytes);
+    std::future<WeightRefs> next;
+    const auto use_group = [&](std::size_t group) {
+      if (!options.stream_weights) return;
+      refs = group == 0 ? ReadGroup(group, progress) : next.get();
+      if (group + 1 < stream_groups.size()) {
+        next = std::async(std::launch::async, [this, group] { return ReadGroup(group + 1); });
+      }
+    };
+    use_group(0);
     if (progress) progress("vision_patch", 0, 1);
     Kernels& k = *kernels;
     const int ord = Ordinal();
@@ -427,9 +480,14 @@ struct VisionTower::Impl {
     const std::string layer_prefix = "vision_encoder.transformer.layers.";
     gemm(ptr(plan.patches), "vision_encoder.patch_conv.weight", ptr(plan.x), tokens, 2048, 588);
     norm(ptr(plan.x), ptr(plan.x), "vision_encoder.ln_pre.weight", tokens, 2048);
-    // Patch kernels and layer 0 share one queue. Do not add a device-wide
-    // synchronization between them; the first completed layer settles both.
+    // The streaming path must settle patches before reusing the weight buffer.
+    if (options.stream_weights) {
+      Check(k.sync(ord));
+      if (progress) progress("vision_patch", 1, 1);
+    }
+    if (options.stream_weights && progress) progress("vision_encode", 0, VisionSpec::kLayers);
     for (int layer = 0; layer < VisionSpec::kLayers; ++layer) {
+      use_group(layer + 1);
       const std::string p = layer_prefix + std::to_string(layer) + ".";
       norm(ptr(plan.x), ptr(plan.norm), p + "attention_norm.weight", tokens, 2048);
       gemm(ptr(plan.norm), p + "attention.wq.weight", ptr(plan.q), tokens, 2048, 2048);
@@ -450,12 +508,11 @@ struct VisionTower::Impl {
       Check(k.silu_mul(ord, ptr(plan.gate), ptr(plan.up), ptr(plan.gate), tokens * 6144));
       gemm(ptr(plan.gate), p + "feed_forward.w2.weight", ptr(plan.tmp), tokens, 2048, 6144);
       Check(k.add(ord, ptr(plan.x), ptr(plan.tmp), tokens * 2048));
-      if (progress) {
-        Check(k.sync(ord));
-        progress("vision_encode", layer + 1, VisionSpec::kLayers);
-      }
+      if (progress || options.stream_weights) Check(k.sync(ord));
+      if (progress) progress("vision_encode", layer + 1, VisionSpec::kLayers);
     }
     if (progress) progress("vision_project", 0, 1);
+    use_group(VisionSpec::kLayers + 1);
     norm(ptr(plan.x), ptr(plan.x), "pre_mm_projector_norm.weight", tokens, 2048);
     Check(k.merge_pack(ord, ptr(plan.x), ptr(plan.gate), grid.patch_rows, grid.patch_cols, 2048));
     gemm(ptr(plan.gate), "patch_merger.merging_layer.weight", ptr(plan.tmp), merged, 2048, 8192);

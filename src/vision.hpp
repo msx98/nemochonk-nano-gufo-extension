@@ -17,6 +17,8 @@ struct VisionOptions {
   Device device = Device::kRocm;
   int ordinal = 0;
   RocmPlacement rocm_placement = RocmPlacement::kPinnedUma;
+  // Lazy double-buffering keeps at most two weight groups on either backend.
+  bool stream_weights = false;
 };
 
 struct VisionSpec {

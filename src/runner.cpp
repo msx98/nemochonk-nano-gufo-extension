@@ -989,6 +989,9 @@ class NemoRunner final : public gufo::ext::HipTextModelRunner {
       options.device = Device::kRocm;
       options.ordinal = 0;
       options.rocm_placement = RocmPlacement::kPinnedUma;
+      // Lazy vision uses a bounded, double-buffered arena on either backend.
+      options.stream_weights = true;
+      gufo::server::Logger::Info("vision", "event=weight_policy mode=layer_streamed slots=2");
       vision_ = std::make_unique<VisionTower>(std::move(options));
       gufo::server::Logger::Info(
           "vision", "event=lazy_create checkpoint=" + checkpoint_.string() +
@@ -996,8 +999,8 @@ class NemoRunner final : public gufo::ext::HipTextModelRunner {
     }
     auto result = vision_->Encode(image, progress);
     // The scheduler's cache/session admission needs room for the next request.
-    // On UMA, keeping 3.1 GiB of tower weights plus the max-image workspace
-    // resident can leave it below the host reserve even though encode succeeds.
+    // Even the bounded two-layer arena and max-image workspace can leave
+    // UMA below the host reserve after encoding.
     constexpr auto kVisionRetainHeadroom =
         gufo::ext::kHostSnapshotHeadroomBytes + (std::uint64_t{1} << 30);
     const auto before = gufo::ext::HostAvailableBytes();

@@ -12,8 +12,12 @@ Files: `src/vision.hpp`, `src/vision.cpp`, `src/vision_kernels.cu`,
   `12` row break, final `13` image end).
 - `VisionTower(VisionOptions)` -> lazy loader. Construction touches neither the
   checkpoint nor device memory. First `Encode`/`EncodeRgb8` opens the checkpoint,
-  reads all 3.11 GiB of vision tensors into one BF16 device allocation, and loads
-  `libnemochonk_vision_{hip,cuda}.so`. `Unload()` or destruction releases weights,
+  loads `libnemochonk_vision_{hip,cuda}.so`. In the serving lazy mode,
+  it streams original BF16 weights through two alternating 104 MiB layer
+  slots (patch and projector groups use the same arena). The next group is
+  read/uploaded concurrently with the current group; a completed GPU boundary
+  is required before that slot can be overwritten. The standalone resident
+  mode remains available as a numerical control. `Unload()` or destruction releases weights,
   kernels, and workspace. `loaded()` and `loaded_bytes()` expose state.
 - `EncodePrepared`/`EncodeRgb8` return `VisionResult { grid, embeddings }` where
   `embeddings` is `[token_rows * token_cols, 3072]` row-major FP32.
@@ -102,8 +106,9 @@ CUDA was also verified: 12100-patch attention improved from 259 to 71 ms
     src/vision_kernels.cu -o <kernel_dir>/libnemochonk_vision_cuda.so`
 - `runner.cpp`: keep `ForwardOptions::weights.vision = false` while using
   `VisionTower`'s own lazy load, otherwise vision weights are allocated twice.
-  Reserve ~3.12 GiB device memory for the lazy allocation (ROCm UMA default,
-  or pass `VisionOptions{device=kCuda, ordinal=cuda_device}`); workspace at
+  Lazy serving reserves ~208 MiB for the two weight slots rather than 3.11 GiB
+  for all vision weights. The implementation is backend-independent (ROCm UMA
+  is the current serving default; CUDA can use the same arena). Workspace at
   max 1540x1540 is ~1.16 GiB. The runner retains the tower only while at least
   5 GiB of host memory is available following encode. Otherwise it calls
   `Unload()` after extracting embeddings, allowing the next request to pass
@@ -141,8 +146,9 @@ GPU kernel output was not compared with a full PyTorch vision forward.
 ## Serving progress and disk continuations
 
 Streaming requests with `return_progress=true` publish named vision load
-(bytes), workspace (bytes), patch embedding, encoder layers, projection and
-conditional unload stages. The subsequent ordinary `prompt_progress` frames
+(bytes of the initial weight group in lazy serving), workspace (bytes), patch
+embedding, encoder layers (including their streamed weight reads), projection
+and conditional unload stages. The subsequent ordinary `prompt_progress` frames
 resume at the current token frontier and advance after every completed
 language-model prefill batch (including batches within an atomic image span).
 The stage counters never count towards the prompt's token counters.
@@ -166,3 +172,32 @@ python3 tools/vision_cache_sse_test.py /path/to/large-square-image.webp --url ht
 The test displaces the live session, changes the text after the original image
 and requires a disk hit without vision processing, then changes the pixels
 without changing the image grid and requires invalidation.
+
+## Two-slot lazy serving validation (2026-12-19)
+
+With the live 131072-context, mixed CUDA/ROCm text model resident, the previous
+first-layer gap of about 132 s was reproduced on the all-resident vision path.
+The two-slot arena pins 218120192 bytes (208.02 MiB) instead of 3339231232
+bytes, without changing any vision arithmetic or 1540px dimensions.
+
+- A live OpenCode request encoded the 55x55 merged grid (3025 embeddings) in
+  about 23 s including lazy load/unload; the subsequent 6785-token prefill and
+  92-token response completed successfully.
+- Full `angel2.WEBP` regression: patch/first-layer transition 2.31 s, all
+  vision stages completed in 41.1 s (slower streamed reads on this request);
+  prefill advanced 0/1024/2048/3072/3109/4133/5157/5314.
+- After live displacement, the identical image with a different question
+  restored 3109 prefix tokens from disk, prefilling only 7 new tokens, 1.85 s
+  response time. Changed pixels of the same 55x55 grid missed the cache,
+  encoded in about 23 s (first layer 1.01 s), and completed in 33.27 s.
+- Stream-only fixture (84x84) passed on CUDA and ROCm, 218120192 arena bytes,
+  matching previous resident checksums (1840.15 CUDA, 1839.97 ROCm),
+  deterministic repeated and post-unload encodes. The direct simultaneous
+  resident-versus-streamed vector parity mode is included for an unloaded
+  test host.
+
+The first-layer delay is thus eliminated in these live runs, consistent with
+pinning pressure; the precise internal HIP runtime spin site was not traced
+(ptrace denied). CUDA reads are prefetched by the same arena logic; the
+existing CUDA allocator uploads synchronously, so independent DMA/compute
+overlap is not claimed.

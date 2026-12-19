@@ -79,6 +79,9 @@ void TestVisionTower(const std::string& checkpoint, const std::string& kernels,
   options.ordinal = 0;
   options.rocm_placement = nemochonk::RocmPlacement::kPinnedUma;
   (void)mib;
+  const bool stream_only = std::getenv("NEMOCHONK_TEST_STREAM_ONLY") != nullptr;
+  options.stream_weights = stream_only;
+  constexpr std::size_t kArenaBytes = 2 * (104ull * 1024 * 1024 + 2 * 4096);
   nemochonk::VisionTower tower(options);
   Require(!tower.loaded() && tower.loaded_bytes() == 0, "tower must be lazy");
   const int w = 84;
@@ -93,7 +96,9 @@ void TestVisionTower(const std::string& checkpoint, const std::string& kernels,
     }
   }
   const auto first = tower.EncodeRgb8(rgb.data(), w, h);
-  Require(tower.loaded() && tower.loaded_bytes() > (3ull << 30), "lazy load on first encode");
+  Require(tower.loaded() &&
+              (stream_only ? tower.loaded_bytes() == kArenaBytes : tower.loaded_bytes() > (3ull << 30)),
+          "lazy load on first encode");
   Require(first.grid.token_rows == 3 && first.grid.token_cols == 3, "result grid");
   Require(first.embeddings.size() == static_cast<std::size_t>(9) * 3072, "embedding size");
   double abs_sum = 0.0;
@@ -114,6 +119,31 @@ void TestVisionTower(const std::string& checkpoint, const std::string& kernels,
             << " max_delta=" << max_delta << std::endl;
   tower.Unload();
   Require(!tower.loaded() && tower.loaded_bytes() == 0, "unload releases weights");
+  if (stream_only) {
+    // For a live, memory-constrained host use the prior resident checksum
+    // recorded by the same fixture, plus deterministic reload verification.
+    const double resident_sum = device == "CUDA" ? 1840.15 : 1839.97;
+    Require(std::abs(abs_sum - resident_sum) < 0.5, "streamed checksum matches resident baseline");
+    Require(tower.EncodeRgb8(rgb.data(), w, h).embeddings == first.embeddings,
+            "streamed reload parity");
+    return;
+  }
+
+  // Reuse the identical image and arithmetic; compare both arena slots across
+  // all 30 layers, across repeated encodes, and after unload/reload.
+  options.stream_weights = true;
+  nemochonk::VisionTower streamed(options);
+  Require(!streamed.loaded(), "streamed tower must be lazy");
+  const auto streamed_first = streamed.EncodeRgb8(rgb.data(), w, h);
+  Require(streamed.loaded_bytes() == kArenaBytes, "two layer weight slots");
+  Require(streamed_first.embeddings == first.embeddings, "streamed/resident output parity");
+  const auto streamed_second = streamed.EncodeRgb8(rgb.data(), w, h);
+  Require(streamed_second.embeddings == first.embeddings, "streamed repeat parity");
+  std::cout << "double-buffered parity passed: bytes=" << streamed.loaded_bytes() << std::endl;
+  streamed.Unload();
+  Require(!streamed.loaded() && streamed.loaded_bytes() == 0, "streamed unload");
+  Require(streamed.EncodeRgb8(rgb.data(), w, h).embeddings == first.embeddings,
+          "streamed reload parity");
 }
 }  // namespace
 
