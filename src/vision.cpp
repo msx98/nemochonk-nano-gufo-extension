@@ -427,7 +427,8 @@ struct VisionTower::Impl {
     const std::string layer_prefix = "vision_encoder.transformer.layers.";
     gemm(ptr(plan.patches), "vision_encoder.patch_conv.weight", ptr(plan.x), tokens, 2048, 588);
     norm(ptr(plan.x), ptr(plan.x), "vision_encoder.ln_pre.weight", tokens, 2048);
-    if (progress) { Check(k.sync(ord)); progress("vision_encode", 0, VisionSpec::kLayers); }
+    // Patch kernels and layer 0 share one queue. Do not add a device-wide
+    // synchronization between them; the first completed layer settles both.
     for (int layer = 0; layer < VisionSpec::kLayers; ++layer) {
       const std::string p = layer_prefix + std::to_string(layer) + ".";
       norm(ptr(plan.x), ptr(plan.norm), p + "attention_norm.weight", tokens, 2048);
