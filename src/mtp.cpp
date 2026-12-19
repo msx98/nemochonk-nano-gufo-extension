@@ -884,11 +884,20 @@ void MtpSession::CaptureSnapshotPiece(std::size_t offset, std::span<std::uint8_t
   g.Sync();
 }
 void MtpSession::RestoreSnapshot(std::span<const std::uint8_t> input) {
-  const auto bytes = StateBytes();
-  Require(input.size() == bytes, "invalid MTP snapshot size");
+  Require(input.size() == StateBytes(), "invalid MTP snapshot size");
+  RestoreSnapshotPiece(0, input);
+}
+void MtpSession::RestoreSnapshotPiece(std::size_t offset, std::span<const std::uint8_t> input) {
+  Require(offset <= StateBytes() && input.size() <= StateBytes()-offset,
+          "invalid MTP snapshot piece");
   auto& g = impl_->model.GpuFor(impl_->model.mtp_device);
-  g.Upload(impl_->kv, input.first(impl_->kv.size));
-  g.Upload(impl_->index, input.subspan(impl_->kv.size));
+  if (offset < impl_->kv.size) {
+    const auto n = std::min(input.size(), impl_->kv.size-offset);
+    g.UploadAt(impl_->kv, offset, input.first(n));
+    input = input.subspan(n);
+    offset += n;
+  }
+  if (!input.empty()) g.UploadAt(impl_->index, offset-impl_->kv.size, input);
   g.Sync();
 }
 }  // namespace nemochonk

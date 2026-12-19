@@ -47,6 +47,46 @@ std::vector<std::uint8_t> Snapshot(nemochonk::ForwardSession& s) {
   s.CaptureSnapshot(bytes);
   return bytes;
 }
+// Exercise the same split representation used by the production cache adapter.
+struct SplitState {
+  std::vector<std::uint8_t> frontier;
+  std::vector<std::vector<std::uint8_t>> rows;
+  bool operator==(const SplitState&) const = default;
+};
+SplitState CaptureSplit(nemochonk::ForwardModel& model, nemochonk::ForwardSession& session) {
+  SplitState state;
+  Check(model.PrivateStateBytes() == session.PrivateStateBytes(), "private_layout_size");
+  state.frontier.resize(session.PrivateStateBytes());
+  // Non-aligned piece boundaries force GPU buffers and metadata to span pieces.
+  for (std::size_t at=0; at<state.frontier.size();) {
+    const auto n=std::min<std::size_t>(65533,state.frontier.size()-at);
+    session.CapturePrivateStatePiece(at,std::span(state.frontier).subspan(at,n));
+    at+=n;
+  }
+  const auto sizes=model.CacheRowSizes();
+  for (std::size_t i=0;i<sizes.size();++i) {
+    const auto rows=session.CacheRows(i);
+    const auto expected=model.MtpEnabled()&&i>=sizes.size()-2
+        ?session.position()-1:session.position();
+    Check(rows==expected,"append_row_frontier");
+    auto& bytes=state.rows.emplace_back(rows*sizes[i]);
+    session.CaptureCacheRows(i,0,bytes);
+  }
+  return state;
+}
+void RestoreSplit(nemochonk::ForwardModel& model,nemochonk::ForwardSession& session,
+                  const SplitState& state) {
+  // Private state can arrive before rows; load the row ranges in reverse order.
+  session.RestorePrivateState(state.frontier);
+  const auto sizes=model.CacheRowSizes();
+  for (std::size_t i=state.rows.size();i-->0;) {
+    const auto& bytes=state.rows[i];
+    const auto middle=bytes.size()/sizes[i]/2;
+    if(middle<bytes.size()/sizes[i])
+      session.RestoreCacheRows(i,middle,std::span(bytes).subspan(middle*sizes[i]));
+    if(middle) session.RestoreCacheRows(i,0,std::span(bytes).first(middle*sizes[i]));
+  }
+}
 }  // namespace
 
 int main() {
@@ -64,6 +104,24 @@ int main() {
       const auto base = Snapshot(*ref);
       const auto candidates =
           std::vector<std::uint32_t>{17, 19, 23, 29};
+      // Roundtrip both the ordinary and speculative MTP frontier, then advance.
+      for (bool draft : {false,true}) {
+        if(draft&&!use_mtp) continue;
+        auto source=model->NewSession();
+        source->RestoreSnapshot(base);
+        if(draft) source->Draft(candidates[0],3);
+        const auto split=CaptureSplit(*model,*source);
+        auto restored=model->NewSession();
+        RestoreSplit(*model,*restored,split);
+        Check(CaptureSplit(*model,*restored)==split,"split_restore_exact");
+        if(use_mtp&&!draft)
+          Check(source->Draft(candidates[0],3)==restored->Draft(candidates[0],3),
+                "split_restore_draft");
+        Check(Close(source->Advance(candidates[0]),restored->Advance(candidates[0])),
+              "split_resume_logits");
+        Check(CaptureSplit(*model,*source)==CaptureSplit(*model,*restored),
+              "split_resume_state");
+      }
       // Full rollback restores the exact pre-batch snapshot including rows.
       {
         auto tx = model->NewSession();

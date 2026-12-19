@@ -6,6 +6,7 @@
 #include <gufo/ext/platform/library.hpp>
 #include <algorithm>
 #include <array>
+#include <type_traits>
 #include <chrono>
 #include <cstring>
 #include <cstdio>
@@ -889,22 +890,23 @@ struct ForwardSession::Impl {
     pending_valid=false;
     pending_written=false;
   }
-  std::size_t SnapshotBytes() const {
+  std::size_t SnapshotBytes(bool private_only=false) const {
     std::size_t total=16;
     for(const auto& state:states) {
       if(state.gdp.owner) {
         total+=state.history_q.size+state.history_k.size+state.history_v.size+state.gdp.size;
-      } else {
+      } else if(!private_only) {
         total+=state.kv.size+state.index.size;
       }
     }
-    if(mtp) total+=mtp->StateBytes()+64+2*parent->impl_->c.dim*sizeof(float);
+    if(mtp) total+=(private_only?MtpSession::kRowBytes:mtp->StateBytes())+64+2*parent->impl_->c.dim*sizeof(float);
     return total;
   }
-  void CaptureSnapshotPiece(std::size_t start, std::span<std::uint8_t> output) {
+  void CaptureSnapshotPiece(std::size_t start, std::span<std::uint8_t> output, bool private_only=false) {
     auto& model=*parent->impl_;
     std::scoped_lock lock(model.mutex);
-    const auto expected=SnapshotBytes();
+    const auto expected=SnapshotBytes(private_only);
+    Require(!tx.active&&valid,"cannot capture tentative state");
     Require(start<=expected && output.size()<=expected-start,"snapshot piece outside state");
     for(const auto& g:model.gpu)if(g)g->Sync();
     const std::size_t end=start+output.size();
@@ -932,14 +934,24 @@ struct ForwardSession::Impl {
       };
       if(state.gdp.owner) {
         copy(state.history_q);copy(state.history_k);copy(state.history_v);copy(state.gdp);
-      } else {
+      } else if(!private_only) {
         copy(state.kv);copy(state.index);
       }
     }
     if(mtp) {
-      piece(mtp->StateBytes(),[&](std::size_t at,std::span<std::uint8_t> out) {
-        mtp->CaptureSnapshotPiece(at,out);
-      });
+      if(private_only) {
+        // The row for the next token is mutable until the token is committed.
+        // Keep it private only if a draft has already written it.
+        piece(MtpSession::kRowBytes,[&](std::size_t at,std::span<std::uint8_t> out) {
+          std::array<std::uint8_t,MtpSession::kRowBytes> row{};
+          if(pending_written) mtp->CaptureRow(pending_written_position,row);
+          std::memcpy(out.data(),row.data()+at,out.size());
+        });
+      } else {
+        piece(mtp->StateBytes(),[&](std::size_t at,std::span<std::uint8_t> out) {
+          mtp->CaptureSnapshotPiece(at,out);
+        });
+      }
       const std::uint64_t meta[8]={
           0x4d54504d45544131ull,pending_position,pending_valid?1ull:0ull,
           pending_written?1ull:0ull,pending_written_token,pending_written_position,
@@ -950,7 +962,7 @@ struct ForwardSession::Impl {
     }
     Require(offset==expected,"snapshot incomplete");
   }
-  void RestoreSnapshot(const std::uint8_t* data,std::size_t size) {
+  void RestoreSnapshot(const std::uint8_t* data,std::size_t size, bool private_only=false) {
     auto& model=*parent->impl_;
     std::scoped_lock lock(model.mutex);
     auto& c=model.c;
@@ -959,7 +971,7 @@ struct ForwardSession::Impl {
     Require(size>=16,"snapshot too small");
     std::memcpy(&restored_position,data,8);
     std::memcpy(&total,data+8,8);
-    Require(total==size && size==SnapshotBytes(),"invalid snapshot header");
+    Require(total==size && size==SnapshotBytes(private_only),"invalid snapshot header");
     Require(restored_position<=model.options.context,"snapshot position outside context");
     std::size_t offset=16;
     for(std::size_t i=0;i<states.size();++i) {
@@ -972,14 +984,15 @@ struct ForwardSession::Impl {
       };
       if(state.gdp.owner) {
         copy(state.history_q);copy(state.history_k);copy(state.history_v);copy(state.gdp);
-      } else {
+      } else if(!private_only) {
         copy(state.kv);copy(state.index);
       }
     }
     if(mtp) {
-      const auto mtp_bytes=mtp->StateBytes();
+      const auto mtp_bytes=private_only?MtpSession::kRowBytes:mtp->StateBytes();
       Require(mtp_bytes<=size-offset,"snapshot MTP overflow");
-      mtp->RestoreSnapshot(std::span<const std::uint8_t>(data+offset,mtp_bytes));
+      const auto mtp_data=std::span<const std::uint8_t>(data+offset,mtp_bytes);
+      if(!private_only) mtp->RestoreSnapshot(mtp_data);
       offset+=mtp_bytes;
       auto read=[&](std::uint64_t& value) {
         Require(sizeof(value)<=size-offset,"snapshot metadata overflow");
@@ -1008,8 +1021,13 @@ struct ForwardSession::Impl {
       mtp_prefix_valid=prefix!=0;
       if(pending_valid)
         Require(pending_position<restored_position,"snapshot pending position invalid");
-      if(pending_written)
+      if(pending_written) {
         Require(pending_written_position<restored_position,"snapshot written position invalid");
+        if(private_only) {
+          Require(pending_written_position+1==restored_position,"invalid MTP frontier");
+          mtp->RestoreRow(pending_written_position,mtp_data);
+        }
+      }
     } else {
       final_hidden.assign(c.dim,0.f);
       pending_valid=false;
@@ -1021,6 +1039,52 @@ struct ForwardSession::Impl {
     pos=static_cast<std::size_t>(restored_position);
     tx.active=false;
     valid=true;
+  }
+  struct RowBuffer {
+    std::size_t layer, row_bytes;
+    bool index;
+  };
+  RowBuffer FindRowBuffer(std::size_t component) const {
+    for(std::size_t i=0;i<states.size();++i) {
+      if(!states[i].kv.owner) continue;
+      if(component<2) return {i,component?kIndexRow:kKvRow,component!=0};
+      component-=2;
+    }
+    if(mtp&&component<2)
+      return {states.size(),component?kIndexRow:kKvRow,component!=0};
+    throw std::out_of_range("unknown cache row component");
+  }
+  std::size_t CacheRows(std::size_t component) const {
+    const auto row=FindRowBuffer(component);
+    // MTP row P consumes token P+1, so the final target row is not immutable.
+    return row.layer<states.size()?pos:(mtp_prefix_valid&&pos?pos-1:0);
+  }
+  template<class Byte>
+  void TransferCacheRows(std::size_t component,std::size_t first,std::span<Byte> bytes) {
+    auto& model=*parent->impl_;
+    std::scoped_lock lock(model.mutex);
+    const auto row=FindRowBuffer(component);
+    const auto limit=std::is_const_v<Byte>?model.options.context:CacheRows(component);
+    Require(bytes.size()%row.row_bytes==0&&first<=limit&&
+            bytes.size()/row.row_bytes<=limit-first,"cache rows outside frontier");
+    if constexpr(!std::is_const_v<Byte>)
+      Require(valid&&!tx.active,"cannot capture tentative rows");
+    const auto offset=first*row.row_bytes;
+    if(row.layer==states.size()) {
+      const auto at=offset+(row.index?model.options.context*kKvRow:0);
+      if constexpr(std::is_const_v<Byte>) mtp->RestoreSnapshotPiece(at,bytes);
+      else mtp->CaptureSnapshotPiece(at,bytes);
+    } else {
+      const auto& gpu=model.GpuFor(model.layers[row.layer].device);
+      const auto& state=states[row.layer];
+      const auto& buffer=row.index?state.index:state.kv;
+      if constexpr(std::is_const_v<Byte>) gpu.UploadAt(buffer,offset,bytes);
+      else {
+        gpu.Sync();
+        gpu.DownloadAt(buffer,offset,bytes);
+      }
+      gpu.Sync();
+    }
   }
   void Reset() {
     auto& model=*parent->impl_;
@@ -1587,6 +1651,40 @@ void ForwardSession::RestoreSnapshot(std::span<const std::uint8_t> input) {
 std::size_t ForwardModel::SnapshotBytes() const {
   const auto state=StateBytes();
   return 16+state.rocm+state.cuda+(impl_->mtp?64+2*impl_->c.dim*sizeof(float):0);
+}
+std::size_t ForwardModel::PrivateStateBytes() const {
+  const auto rows=CacheRowSizes();
+  std::size_t bytes=SnapshotBytes();
+  for(auto row:rows) bytes-=impl_->options.context*row;
+  return bytes+(impl_->mtp?MtpSession::kRowBytes:0);
+}
+std::vector<std::size_t> ForwardModel::CacheRowSizes() const {
+  std::vector<std::size_t> result;
+  for(const auto& layer:impl_->layers) {
+    if(layer.block.mixer!=Mixer::kGdp) {
+      result.push_back(kKvRow);
+      result.push_back(kIndexRow);
+    }
+  }
+  if(impl_->mtp) {
+    result.push_back(kKvRow);
+    result.push_back(kIndexRow);
+  }
+  return result;
+}
+std::size_t ForwardSession::PrivateStateBytes() const {return impl_->SnapshotBytes(true);}
+void ForwardSession::CapturePrivateStatePiece(std::size_t offset,std::span<std::uint8_t> output) {
+  impl_->CaptureSnapshotPiece(offset,output,true);
+}
+void ForwardSession::RestorePrivateState(std::span<const std::uint8_t> input) {
+  impl_->RestoreSnapshot(input.data(),input.size(),true);
+}
+std::size_t ForwardSession::CacheRows(std::size_t component) const {return impl_->CacheRows(component);}
+void ForwardSession::CaptureCacheRows(std::size_t component,std::size_t first,std::span<std::uint8_t> output) {
+  impl_->TransferCacheRows(component,first,output);
+}
+void ForwardSession::RestoreCacheRows(std::size_t component,std::size_t first,std::span<const std::uint8_t> input) {
+  impl_->TransferCacheRows(component,first,input);
 }
 void ForwardSession::Reset(){std::scoped_lock lock(impl_->parent->impl_->mutex);impl_->Reset();}
 }  // namespace nemochonk

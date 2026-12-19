@@ -71,9 +71,12 @@ struct NemoPromptContext final : gufo::ext::TextPromptContext {
 };
 
 class NemoState;
-class EmptySlot final : public gufo::cache::Slot {
+class NemoCacheSlot final : public gufo::cache::Slot {
  public:
-  bool IsValid() const noexcept override { return true; }
+  bool IsValid() const noexcept override { return !restoring && !restore_failed; }
+  bool restoring{false}, restore_failed{false};
+  std::vector<gufo::cache::Rows> restore_positions;
+  std::vector<std::vector<std::pair<gufo::cache::Rows,gufo::cache::Rows>>> restored_rows;
   ForwardSession& EnsureSession() {
     if (!session) {
       if (!model) throw std::logic_error("nemochonk slot has no model");
@@ -103,17 +106,22 @@ gufo::cache::Completion Immediate() {
   return gufo::cache::Completion(std::make_unique<OkSignal>());
 }
 
-class EmptyAdapter final : public gufo::cache::Adapter {
+class NemoCacheAdapter final : public gufo::cache::Adapter {
  public:
-  EmptyAdapter(std::shared_ptr<ForwardModel> model, std::size_t snapshot_bytes,
+  NemoCacheAdapter(std::shared_ptr<ForwardModel> model, std::size_t snapshot_bytes,
                std::uint32_t max_context, std::size_t prefill_chunk_tokens)
       : model_(std::move(model)), snapshot_bytes_(snapshot_bytes),
         max_context_(max_context),
         prefill_chunk_tokens_(prefill_chunk_tokens) {
-    descriptor_.id = {1};
-    descriptor_.layout_version = 1;
-    descriptor_.kind = gufo::cache::ComponentKind::kPrivateState;
-    descriptor_.state_bytes = snapshot_bytes;
+    descriptors_.push_back({.id={1}, .layout_version=1,
+        .kind=gufo::cache::ComponentKind::kPrivateState,
+        .state_bytes=snapshot_bytes});
+    for(const auto row_bytes:model_->CacheRowSizes()) {
+      descriptors_.push_back({
+          .id={static_cast<std::uint32_t>(descriptors_.size()+1)},
+          .layout_version=1, .kind=gufo::cache::ComponentKind::kAppendRows,
+          .row_bytes=row_bytes, .rows_per_chunk=1024});
+    }
   }
   gufo::cache::Capabilities GetCapabilities() const override {
     return {.continuation = true,
@@ -122,20 +130,20 @@ class EmptyAdapter final : public gufo::cache::Adapter {
   }
   std::vector<gufo::cache::BackingClass> BackingPlan(
       std::size_t ram) const override {
-    constexpr std::size_t kAlignment = 65536;
-    const auto block = (snapshot_bytes_ + kAlignment - 1) / kAlignment * kAlignment;
-    const auto overhead = std::size_t{8} << 20;
-    if (ram <= overhead + block) return {};
-    const auto blocks = (ram - overhead) / (block + 4096);
-    if (blocks == 0) return {};
-    return {{block, blocks, 4096 + blocks * 4096}};
+    // Shared pages serve both append chunks and private frontiers.
+    constexpr std::size_t page=65536, per_block=1024, header=4096;
+    const auto budget=ram>(4ULL<<20)?(ram-(4ULL<<20))/10*9:0;
+    if(budget<=header) return {};
+    const auto blocks=(budget-header)/(page+per_block);
+    if(!blocks) return {};
+    return {{page,blocks,header+blocks*per_block}};
   }
   std::span<const gufo::cache::ComponentDescriptor> Components() const override {
-    return std::span<const gufo::cache::ComponentDescriptor>(&descriptor_, 1);
+    return descriptors_;
   }
   gufo::cache::Identity CompatibilityIdentity() const override {
     gufo::cache::Identity identity{'n', 'e', 'm', 'o', 'c', 'h', 'o', 'n',
-                                   'k', 'v', '4'};
+                                   'k', 'v', '5'};
     for (unsigned i = 0; i < 8; ++i)
       identity.push_back(static_cast<std::uint8_t>(snapshot_bytes_ >> (8 * i)));
     for (unsigned i = 0; i < 4; ++i)
@@ -146,7 +154,7 @@ class EmptyAdapter final : public gufo::cache::Adapter {
   }
   std::unique_ptr<gufo::cache::Slot> CreateSlot(
       gufo::cache::MutationGuard&) override {
-    auto slot = std::make_unique<EmptySlot>();
+    auto slot = std::make_unique<NemoCacheSlot>();
     slot->model = model_;
     return slot;
   }
@@ -173,16 +181,12 @@ class EmptyAdapter final : public gufo::cache::Adapter {
                                       gufo::cache::ComponentId,
                                       gufo::cache::Rows, gufo::cache::Rows,
                                       std::span<std::byte>,
-                                      gufo::cache::Stream&) override {
-    throw std::logic_error("nemochonk has no row cache");
-  }
+                                      gufo::cache::Stream&) override;
   gufo::cache::Completion CopyRowsIn(gufo::cache::Slot&,
                                      gufo::cache::ComponentId,
                                      gufo::cache::Rows, gufo::cache::Rows,
                                      std::span<const std::byte>,
-                                     gufo::cache::Stream&) override {
-    throw std::logic_error("nemochonk has no row cache");
-  }
+                                     gufo::cache::Stream&) override;
   gufo::cache::Completion CapturePrivatePiece(
       const gufo::cache::Slot&, gufo::cache::ComponentId, std::size_t,
       std::span<std::byte>, gufo::cache::Stream&) override;
@@ -201,12 +205,12 @@ class EmptyAdapter final : public gufo::cache::Adapter {
   std::size_t snapshot_bytes_;
   std::uint32_t max_context_;
   std::size_t prefill_chunk_tokens_;
-  gufo::cache::ComponentDescriptor descriptor_;
+  std::vector<gufo::cache::ComponentDescriptor> descriptors_;
 };
 
 class NemoState final : public TextRunnerState {
  public:
-  NemoState(std::shared_ptr<ForwardModel> model, EmptySlot& slot)
+  NemoState(std::shared_ptr<ForwardModel> model, NemoCacheSlot& slot)
       : parent_(std::move(model)), slot_(&slot),
         session_(&slot.EnsureSession()) {
     slot_->state = this;
@@ -221,6 +225,10 @@ class NemoState final : public TextRunnerState {
     }
     slot_->logits.clear();
     slot_->has_logits = false;
+    slot_->restoring = false;
+    slot_->restore_failed = false;
+    slot_->restore_positions.clear();
+    slot_->restored_rows.clear();
     restoring_ = false;
     restore_ready_ = false;
     restore_buffer_.clear();
@@ -257,13 +265,13 @@ class NemoState final : public TextRunnerState {
     return prompt_;
   }
   void CaptureSnapshot(std::span<std::byte> bytes) {
-    const auto session_bytes = session_->SnapshotBytes();
+    const auto session_bytes = session_->PrivateStateBytes();
     const auto expected = session_bytes + 8 + kVocab * sizeof(float);
     if (bytes.size() != expected)
       throw std::logic_error("nemochonk snapshot size mismatch");
     auto raw = std::span<std::uint8_t>(
         reinterpret_cast<std::uint8_t*>(bytes.data()), bytes.size());
-    session_->CaptureSnapshot(raw.first(session_bytes));
+    session_->CapturePrivateStatePiece(0,raw.first(session_bytes));
     const auto has_logits = slot_->has_logits &&
                             slot_->logits.size() == kVocab;
     const std::uint64_t has = has_logits ? 1 : 0;
@@ -275,16 +283,16 @@ class NemoState final : public TextRunnerState {
       std::memset(out, 0, kVocab * sizeof(float));
   }
   [[nodiscard]] std::size_t snapshot_bytes() const {
-    return session_->SnapshotBytes() + 8 + kVocab * sizeof(float);
+    return session_->PrivateStateBytes() + 8 + kVocab * sizeof(float);
   }
   void RestoreSnapshot(std::span<const std::byte> bytes) {
-    const auto session_bytes = session_->SnapshotBytes();
+    const auto session_bytes = session_->PrivateStateBytes();
     const auto expected = session_bytes + 8 + kVocab * sizeof(float);
     if (bytes.size() != expected)
       throw std::logic_error("nemochonk snapshot size mismatch");
     auto raw = std::span<const std::uint8_t>(
         reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size());
-    session_->RestoreSnapshot(raw.first(session_bytes));
+    session_->RestorePrivateState(raw.first(session_bytes));
     std::uint64_t has{};
     std::memcpy(&has, raw.data() + session_bytes, 8);
     if (has != 0) {
@@ -301,12 +309,12 @@ class NemoState final : public TextRunnerState {
     const auto total = snapshot_bytes();
     if (offset > total || bytes.size() > total - offset)
       throw std::invalid_argument("nemochonk snapshot piece outside state");
-    const auto session_bytes = session_->SnapshotBytes();
+    const auto session_bytes = session_->PrivateStateBytes();
     auto raw = std::span<std::uint8_t>(
         reinterpret_cast<std::uint8_t*>(bytes.data()), bytes.size());
     if (offset < session_bytes) {
       const auto n = std::min(raw.size(), session_bytes - offset);
-      session_->CaptureSnapshotPiece(offset, raw.first(n));
+      session_->CapturePrivateStatePiece(offset, raw.first(n));
       raw = raw.subspan(n);
       offset += n;
     }
@@ -373,7 +381,7 @@ class NemoState final : public TextRunnerState {
   }
  private:
   std::shared_ptr<ForwardModel> parent_;
-  EmptySlot* slot_{nullptr};
+  NemoCacheSlot* slot_{nullptr};
   ForwardSession* session_{nullptr};
   std::shared_ptr<const NemoPromptContext> prompt_;
   CancellationCheck cancelled_;
@@ -384,83 +392,180 @@ class NemoState final : public TextRunnerState {
   std::size_t restore_received_{0};
 };
 
-std::vector<gufo::cache::ComponentPosition> EmptyAdapter::Positions(
+std::vector<gufo::cache::ComponentPosition> NemoCacheAdapter::Positions(
     const gufo::cache::Slot& slot) const {
-  const auto* value = dynamic_cast<const EmptySlot*>(&slot);
-  const auto rows =
-      value != nullptr ? static_cast<gufo::cache::Rows>(value->position()) : 0;
-  return {{.id = {1}, .valid_rows = rows}};
+  const auto* value=dynamic_cast<const NemoCacheSlot*>(&slot);
+  if(!value) throw std::invalid_argument("unknown nemochonk slot");
+  std::vector<gufo::cache::ComponentPosition> positions;
+  for(std::size_t i=0;i<descriptors_.size();++i) {
+    const auto rows=i==0?value->position():
+        (value->session?value->session->CacheRows(i-1):0);
+    positions.push_back({.id=descriptors_[i].id,.valid_rows=rows});
+  }
+  return positions;
 }
 
-void EmptyAdapter::BeginRestore(
+void NemoCacheAdapter::BeginRestore(
     gufo::cache::Slot& slot,
     std::span<const gufo::cache::ComponentPosition> positions) {
-  auto* value = dynamic_cast<EmptySlot*>(&slot);
-  if (value == nullptr || value->state == nullptr)
-    throw std::logic_error("nemochonk slot has no bound state");
-  if (positions.size() != 1 || positions[0].id.value != 1)
-    throw std::invalid_argument("nemochonk restore requires one snapshot");
+  auto* value=dynamic_cast<NemoCacheSlot*>(&slot);
+  if(!value||!value->state||!value->IsValid())
+    throw std::logic_error("nemochonk slot cannot restore");
+  if(positions.size()!=descriptors_.size())
+    throw std::invalid_argument("incorrect nemochonk restore components");
+  std::vector<gufo::cache::Rows> rows(descriptors_.size());
+  std::vector<bool> seen(descriptors_.size());
+  for(const auto& p:positions) {
+    if(!p.id.value||p.id.value>rows.size()||seen[p.id.value-1]||
+       p.valid_rows>max_context_)
+      throw std::invalid_argument("invalid nemochonk restore position");
+    seen[p.id.value-1]=true;
+    rows[p.id.value-1]=p.valid_rows;
+  }
+  // The target rows and the recurrent state advance together; MTP is shifted.
+  for(std::size_t i=1;i<rows.size();++i) {
+    const bool mtp=model_->MtpEnabled()&&i>=rows.size()-2;
+    if(mtp?(rows[i]!=0&&rows[i]!=(rows[0]?rows[0]-1:0)):rows[i]!=rows[0])
+      throw std::invalid_argument("incoherent nemochonk restore positions");
+  }
+  value->restore_positions=std::move(rows);
+  value->restored_rows.assign(descriptors_.size(),{});
   value->state->BeginRestore();
+  value->restoring=true;
 }
 
-gufo::cache::Completion EmptyAdapter::CapturePrivate(
+gufo::cache::Completion NemoCacheAdapter::CopyRowsOut(
+    const gufo::cache::Slot& slot, gufo::cache::ComponentId id,
+    gufo::cache::Rows first, gufo::cache::Rows end,
+    std::span<std::byte> bytes, gufo::cache::Stream&) {
+  const auto* value=dynamic_cast<const NemoCacheSlot*>(&slot);
+  if(!value||!value->state||!value->IsValid()||id.value<2||
+      id.value>descriptors_.size()||first>end||
+      end>value->session->CacheRows(id.value-2)||
+      bytes.size()!=(end-first)*descriptors_[id.value-1].row_bytes)
+    throw std::invalid_argument("invalid nemochonk cache capture");
+  value->session->CaptureCacheRows(id.value-2,first,
+      {reinterpret_cast<std::uint8_t*>(bytes.data()),bytes.size()});
+  return Immediate();
+}
+
+gufo::cache::Completion NemoCacheAdapter::CopyRowsIn(
+    gufo::cache::Slot& slot, gufo::cache::ComponentId id,
+    gufo::cache::Rows first, gufo::cache::Rows end,
+    std::span<const std::byte> bytes, gufo::cache::Stream&) {
+  auto* value=dynamic_cast<NemoCacheSlot*>(&slot);
+  if(!value||!value->restoring||value->restore_failed)
+    throw std::logic_error("nemochonk restore has not begun");
+  try {
+    if(id.value<2||id.value>descriptors_.size()||first>=end||
+       end>value->restore_positions[id.value-1]||
+       bytes.size()!=(end-first)*descriptors_[id.value-1].row_bytes)
+      throw std::invalid_argument("invalid nemochonk cache restore");
+    auto& ranges=value->restored_rows[id.value-1];
+    auto next=std::lower_bound(ranges.begin(),ranges.end(),first,
+        [](const auto& r,auto at){return r.first<at;});
+    if((next!=ranges.end()&&next->first<end)||
+       (next!=ranges.begin()&&std::prev(next)->second>first))
+      throw std::invalid_argument("nemochonk restore rows overlap");
+    value->session->RestoreCacheRows(id.value-2,first,
+        {reinterpret_cast<const std::uint8_t*>(bytes.data()),bytes.size()});
+    ranges.insert(next,{first,end});
+    return Immediate();
+  } catch(...) {
+    value->restore_failed=true;
+    throw;
+  }
+}
+
+gufo::cache::Completion NemoCacheAdapter::CapturePrivate(
     const gufo::cache::Slot& slot, gufo::cache::ComponentId id,
     std::span<std::byte> bytes, gufo::cache::Stream&) {
   if (id.value != 1) throw std::invalid_argument("unknown nemochonk component");
-  const auto* value = dynamic_cast<const EmptySlot*>(&slot);
+  const auto* value = dynamic_cast<const NemoCacheSlot*>(&slot);
   if (value == nullptr || value->state == nullptr)
     throw std::logic_error("nemochonk slot has no bound state");
   value->state->CaptureSnapshot(bytes);
   return Immediate();
 }
 
-gufo::cache::Completion EmptyAdapter::CapturePrivatePiece(
+gufo::cache::Completion NemoCacheAdapter::CapturePrivatePiece(
     const gufo::cache::Slot& slot, gufo::cache::ComponentId id,
     std::size_t offset, std::span<std::byte> bytes, gufo::cache::Stream&) {
   if (id.value != 1) throw std::invalid_argument("unknown nemochonk component");
-  const auto* value = dynamic_cast<const EmptySlot*>(&slot);
+  const auto* value = dynamic_cast<const NemoCacheSlot*>(&slot);
   if (value == nullptr || value->state == nullptr)
     throw std::logic_error("nemochonk slot has no bound state");
   value->state->CaptureSnapshotPiece(offset, bytes);
   return Immediate();
 }
 
-gufo::cache::Completion EmptyAdapter::LoadPrivate(
+gufo::cache::Completion NemoCacheAdapter::LoadPrivate(
     gufo::cache::Slot& slot, gufo::cache::ComponentId id,
     std::span<const std::byte> bytes, gufo::cache::Stream&) {
-  if (id.value != 1) throw std::invalid_argument("unknown nemochonk component");
-  auto* value = dynamic_cast<EmptySlot*>(&slot);
-  if (value == nullptr || value->state == nullptr)
-    throw std::logic_error("nemochonk slot has no bound state");
-  value->state->LoadSnapshotWhole(bytes);
-  return Immediate();
+  auto* value=dynamic_cast<NemoCacheSlot*>(&slot);
+  if(!value||!value->state||!value->restoring||value->restore_failed)
+    throw std::logic_error("nemochonk restore has not begun");
+  try {
+    if(id.value!=1||value->state->ValidateRestore())
+      throw std::invalid_argument("invalid nemochonk private restore");
+    value->state->LoadSnapshotWhole(bytes);
+    return Immediate();
+  } catch(...) {
+    value->restore_failed=true;
+    throw;
+  }
 }
 
-gufo::cache::Completion EmptyAdapter::LoadPrivatePiece(
+gufo::cache::Completion NemoCacheAdapter::LoadPrivatePiece(
     gufo::cache::Slot& slot, gufo::cache::ComponentId id, std::size_t offset,
     std::span<const std::byte> bytes, gufo::cache::Stream&) {
-  if (id.value != 1) throw std::invalid_argument("unknown nemochonk component");
-  auto* value = dynamic_cast<EmptySlot*>(&slot);
-  if (value == nullptr || value->state == nullptr)
-    throw std::logic_error("nemochonk slot has no bound state");
-  value->state->LoadSnapshotPiece(offset, bytes);
-  return Immediate();
+  auto* value=dynamic_cast<NemoCacheSlot*>(&slot);
+  if(!value||!value->state||!value->restoring||value->restore_failed)
+    throw std::logic_error("nemochonk restore has not begun");
+  try {
+    if(id.value!=1||value->state->ValidateRestore())
+      throw std::invalid_argument("invalid nemochonk private restore");
+    value->state->LoadSnapshotPiece(offset, bytes);
+    return Immediate();
+  } catch(...) {
+    value->restore_failed=true;
+    throw;
+  }
 }
 
-bool EmptyAdapter::Validate(
+bool NemoCacheAdapter::Validate(
     gufo::cache::Slot& slot,
     std::span<const gufo::cache::ComponentPosition> positions) {
-  auto* value = dynamic_cast<EmptySlot*>(&slot);
-  if (value == nullptr || value->state == nullptr || positions.size() != 1 ||
-      positions[0].id.value != 1 ||
-      positions[0].valid_rows != value->state->position() ||
-      !value->state->ValidateRestore())
-    return false;
+  auto* value=dynamic_cast<NemoCacheSlot*>(&slot);
+  if(!value||!value->restoring)
+    throw std::logic_error("nemochonk restore has not begun");
+  const auto fail=[&]{value->restore_failed=true;return false;};
+  if(value->restore_failed||!value->state||!value->state->ValidateRestore()||
+     positions.size()!=descriptors_.size()) return fail();
+  const auto actual=Positions(slot);
+  std::vector<bool> seen(descriptors_.size());
+  for(const auto& p:positions) {
+    if(!p.id.value||p.id.value>actual.size()||seen[p.id.value-1]||
+       p!=actual[p.id.value-1]||p.valid_rows!=value->restore_positions[p.id.value-1])
+      return fail();
+    seen[p.id.value-1]=true;
+  }
+  for(std::size_t i=1;i<actual.size();++i) {
+    gufo::cache::Rows at=0;
+    for(const auto& [first,end]:value->restored_rows[i]) {
+      if(first!=at) return fail();
+      at=end;
+    }
+    if(at!=actual[i].valid_rows) return fail();
+  }
+  value->restoring=false;
+  value->restore_positions.clear();
+  value->restored_rows.clear();
   return true;
 }
 
-bool EmptyAdapter::Invalidate(gufo::cache::Slot& slot) noexcept {
-  auto* value = dynamic_cast<EmptySlot*>(&slot);
+bool NemoCacheAdapter::Invalidate(gufo::cache::Slot& slot) noexcept {
+  auto* value = dynamic_cast<NemoCacheSlot*>(&slot);
   if (value == nullptr) return true;
   if (value->state != nullptr) {
     value->state->Invalidate();
@@ -474,6 +579,10 @@ bool EmptyAdapter::Invalidate(gufo::cache::Slot& slot) noexcept {
   }
   value->logits.clear();
   value->has_logits = false;
+  value->restoring=false;
+  value->restore_failed=false;
+  value->restore_positions.clear();
+  value->restored_rows.clear();
   return true;
 }
 
@@ -495,7 +604,7 @@ class NemoRunner final : public gufo::ext::HipTextModelRunner {
         tokenizer_(std::move(tokenizer)),
         max_context_(std::max<std::uint32_t>(
             1, std::min<std::uint32_t>(max_context, model_->context()))),
-        snapshot_bytes_(model_->SnapshotBytes() + 8 + kVocab * sizeof(float)),
+        snapshot_bytes_(model_->PrivateStateBytes() + 8 + kVocab * sizeof(float)),
         checkpoint_(std::move(checkpoint)),
         kernel_directory_(std::move(kernel_directory)),
         draft_depth_(draft_depth) {}
@@ -744,15 +853,15 @@ class NemoRunner final : public gufo::ext::HipTextModelRunner {
     gufo::hip::ComponentCacheHooks hooks;
     hooks.host_ceiling = [] { return std::size_t{6} << 30; };
     return gufo::hip::CreateHipComponentCacheResources(
-        std::make_unique<EmptyAdapter>(model_, snapshot_bytes_, max_context_,
+        std::make_unique<NemoCacheAdapter>(model_, snapshot_bytes_, max_context_,
                                        model_->PrefillChunkTokens()),
         ledger, std::move(hooks));
   }
 
   [[nodiscard]] std::unique_ptr<TextRunnerState> BindComponentState(
       gufo::cache::Adapter& adapter, gufo::cache::Slot& slot) const override {
-    auto* empty_adapter = dynamic_cast<EmptyAdapter*>(&adapter);
-    auto* empty_slot = dynamic_cast<EmptySlot*>(&slot);
+    auto* empty_adapter = dynamic_cast<NemoCacheAdapter*>(&adapter);
+    auto* empty_slot = dynamic_cast<NemoCacheSlot*>(&slot);
     if (empty_adapter == nullptr || empty_slot == nullptr)
       throw std::logic_error("nemochonk adapter slot mismatch");
     if (!empty_slot->model) empty_slot->model = model_;

@@ -122,6 +122,15 @@ class ForwardSession {
   void CaptureSnapshot(std::span<std::uint8_t> output);
   void CaptureSnapshotPiece(std::size_t offset, std::span<std::uint8_t> output);
   void RestoreSnapshot(std::span<const std::uint8_t> input);
+  // Continuation cache: immutable attention rows and a private recurrent frontier.
+  std::size_t PrivateStateBytes() const;
+  void CapturePrivateStatePiece(std::size_t offset, std::span<std::uint8_t> output);
+  void RestorePrivateState(std::span<const std::uint8_t> input);
+  std::size_t CacheRows(std::size_t component) const;
+  void CaptureCacheRows(std::size_t component, std::size_t first,
+                        std::span<std::uint8_t> output);
+  void RestoreCacheRows(std::size_t component, std::size_t first,
+                        std::span<const std::uint8_t> input);
   void Reset();
  private:
   friend class ForwardModel;
@@ -142,6 +151,8 @@ class ForwardModel : public std::enable_shared_from_this<ForwardModel> {
   std::size_t MtpDepth() const noexcept;
   StateFootprint StateBytes() const;
   std::size_t SnapshotBytes() const;
+  std::size_t PrivateStateBytes() const;
+  std::vector<std::size_t> CacheRowSizes() const;
   std::unique_ptr<ForwardSession> NewSession();
  private:
   friend class ForwardSession;
