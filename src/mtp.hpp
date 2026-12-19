@@ -95,6 +95,7 @@ class MtpSession {
   void CaptureRow(std::size_t position, std::span<std::uint8_t> output) const;
   void RestoreRow(std::size_t position, std::span<const std::uint8_t> input);
   void CaptureSnapshot(std::span<std::uint8_t> output) const;
+  void CaptureSnapshotPiece(std::size_t offset, std::span<std::uint8_t> output) const;
   void RestoreSnapshot(std::span<const std::uint8_t> input);
   // The caller overwrites stale rows by issuing the next Step at the correct
   // position; attention at position P reads only rows 0..P.

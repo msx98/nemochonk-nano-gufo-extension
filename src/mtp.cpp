@@ -866,12 +866,21 @@ void MtpSession::RestoreRow(std::size_t position,
   g.Sync();
 }
 void MtpSession::CaptureSnapshot(std::span<std::uint8_t> output) const {
-  const auto bytes = StateBytes();
-  Require(output.size() == bytes, "invalid MTP snapshot size");
+  Require(output.size() == StateBytes(), "invalid MTP snapshot size");
+  CaptureSnapshotPiece(0, output);
+}
+void MtpSession::CaptureSnapshotPiece(std::size_t offset, std::span<std::uint8_t> output) const {
+  Require(offset <= StateBytes() && output.size() <= StateBytes()-offset,
+          "invalid MTP snapshot piece");
   auto& g = impl_->model.GpuFor(impl_->model.mtp_device);
   g.Sync();
-  g.Download(impl_->kv, output.first(impl_->kv.size));
-  g.Download(impl_->index, output.subspan(impl_->kv.size));
+  if (offset < impl_->kv.size) {
+    const auto n = std::min(output.size(), impl_->kv.size-offset);
+    g.DownloadAt(impl_->kv, offset, output.first(n));
+    output = output.subspan(n);
+    offset += n;
+  }
+  if (!output.empty()) g.DownloadAt(impl_->index, offset-impl_->kv.size, output);
   g.Sync();
 }
 void MtpSession::RestoreSnapshot(std::span<const std::uint8_t> input) {

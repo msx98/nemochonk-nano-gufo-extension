@@ -221,8 +221,6 @@ class NemoState final : public TextRunnerState {
     }
     slot_->logits.clear();
     slot_->has_logits = false;
-    capture_cache_.clear();
-    capture_cache_valid_ = false;
     restoring_ = false;
     restore_ready_ = false;
     restore_buffer_.clear();
@@ -242,17 +240,11 @@ class NemoState final : public TextRunnerState {
   void SetLogits(std::vector<float> values) {
     slot_->logits = std::move(values);
     slot_->has_logits = !slot_->logits.empty();
-    InvalidateCaptureCache();
   }
   [[nodiscard]] bool has_logits() const { return slot_->has_logits; }
   void ClearLogits() {
     slot_->logits.clear();
     slot_->has_logits = false;
-    InvalidateCaptureCache();
-  }
-  void InvalidateCaptureCache() noexcept {
-    std::vector<std::byte>().swap(capture_cache_);
-    capture_cache_valid_ = false;
   }
   [[nodiscard]] bool cancelled() const {
     return cancelled_ && cancelled_();
@@ -304,20 +296,34 @@ class NemoState final : public TextRunnerState {
       slot_->logits.clear();
       slot_->has_logits = false;
     }
-    InvalidateCaptureCache();
   }
   void CaptureSnapshotPiece(std::size_t offset, std::span<std::byte> bytes) {
     const auto total = snapshot_bytes();
     if (offset > total || bytes.size() > total - offset)
       throw std::invalid_argument("nemochonk snapshot piece outside state");
-    if (!capture_cache_valid_) {
-      capture_cache_.assign(total, std::byte{});
-      CaptureSnapshot(capture_cache_);
-      capture_cache_valid_ = true;
+    const auto session_bytes = session_->SnapshotBytes();
+    auto raw = std::span<std::uint8_t>(
+        reinterpret_cast<std::uint8_t*>(bytes.data()), bytes.size());
+    if (offset < session_bytes) {
+      const auto n = std::min(raw.size(), session_bytes - offset);
+      session_->CaptureSnapshotPiece(offset, raw.first(n));
+      raw = raw.subspan(n);
+      offset += n;
     }
-    if (!bytes.empty())
-      std::memcpy(bytes.data(), capture_cache_.data() + offset, bytes.size());
-    if (offset + bytes.size() == total) InvalidateCaptureCache();
+    if (raw.empty()) return;
+    const std::uint64_t has = slot_->has_logits && slot_->logits.size() == kVocab;
+    auto at = offset - session_bytes;
+    if (at < sizeof has) {
+      const auto n = std::min(raw.size(), sizeof has - at);
+      std::memcpy(raw.data(), reinterpret_cast<const std::uint8_t*>(&has) + at, n);
+      raw = raw.subspan(n);
+      at += n;
+    }
+    if (raw.empty()) return;
+    if (has)
+      std::memcpy(raw.data(), reinterpret_cast<const std::uint8_t*>(slot_->logits.data()) + at - sizeof has, raw.size());
+    else
+      std::memset(raw.data(), 0, raw.size());
   }
   void BeginRestore() {
     restoring_ = true;
@@ -325,7 +331,6 @@ class NemoState final : public TextRunnerState {
     restore_buffer_.clear();
     restore_ranges_.clear();
     restore_received_ = 0;
-    InvalidateCaptureCache();
   }
   void LoadSnapshotWhole(std::span<const std::byte> bytes) {
     RestoreSnapshot(bytes);
@@ -372,8 +377,6 @@ class NemoState final : public TextRunnerState {
   ForwardSession* session_{nullptr};
   std::shared_ptr<const NemoPromptContext> prompt_;
   CancellationCheck cancelled_;
-  std::vector<std::byte> capture_cache_;
-  bool capture_cache_valid_{false};
   bool restoring_{false};
   bool restore_ready_{false};
   std::vector<std::byte> restore_buffer_;
@@ -699,9 +702,12 @@ class NemoRunner final : public gufo::ext::HipTextModelRunner {
     }
     const auto full = running.Finish();
     context->cache_identity.assign(full.begin(), full.end());
+    // Preserve the last complete image even when later text or assistant
+    // framing changes. CacheIdentity() includes all images through this edge.
+    const auto image_boundary = images.empty() ? 0 : images.back()->first + images.back()->tokens;
     context->images = std::move(images);
     return gufo::ext::TextPreparedPrompt{std::move(tokens),
-                                         std::move(context), 0};
+                                         std::move(context), image_boundary};
   }
 
   [[nodiscard]] std::optional<std::size_t> CountPromptTokens(
@@ -814,10 +820,15 @@ class NemoRunner final : public gufo::ext::HipTextModelRunner {
       }
     }
     const bool want = end == prompt.size() || end == max_context_;
+    ForwardSession::PrefillProgress progress;
+    if (value.auxiliary_progress())
+      progress = [&](std::size_t done) {
+        value.auxiliary_progress()({}, done, consumed);
+      };
     auto logits = overrides.empty()
-                      ? value.session().Prefill(ids, want)
+                      ? value.session().Prefill(ids, want, progress)
                       : value.session().PrefillWithEmbeddings(ids, want,
-                                                              overrides);
+                                                              overrides, progress);
     if (want)
       value.SetLogits(std::move(logits));
     else

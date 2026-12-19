@@ -389,7 +389,7 @@ struct VisionTower::Impl {
 
   VisionResult EncodeLocked(const PreparedImage& image, const VisionProgress& progress) {
     LoadLocked(progress);
-    if (progress) progress("vision_encode", 0, VisionSpec::kLayers);
+
     const auto& grid = image.grid;
     Require(grid.width > 0 && grid.height > 0 && grid.patch_rows > 0 &&
                 grid.patch_cols > 0 && grid.patch_rows % 2 == 0 && grid.patch_cols % 2 == 0,
@@ -400,6 +400,7 @@ struct VisionTower::Impl {
     const std::size_t pixels = static_cast<std::size_t>(grid.width) * grid.height * 3;
     Require(image.pixels.size() == pixels, "prepared pixel buffer size mismatch");
     const WorkspacePlan plan = PlanWorkspace(tokens, static_cast<int>(pixels));
+    if (progress) progress("vision_workspace", 0, plan.bytes);
     if (!workspace || workspace_bytes < plan.bytes) {
       workspace = allocator.allocate(plan.bytes);
       Require(bool(workspace), "vision workspace allocation failed");
@@ -411,6 +412,8 @@ struct VisionTower::Impl {
                      std::span<const std::uint8_t>(
                          reinterpret_cast<const std::uint8_t*>(image.pixels.data()),
                          image.pixels.size() * sizeof(float)));
+    if (progress) progress("vision_workspace", plan.bytes, plan.bytes);
+    if (progress) progress("vision_patch", 0, 1);
     Kernels& k = *kernels;
     const int ord = Ordinal();
     Check(k.patchify(ord, ptr(plan.image), ptr(plan.patches), 3, grid.height, grid.width, 14, 14));
@@ -424,6 +427,7 @@ struct VisionTower::Impl {
     const std::string layer_prefix = "vision_encoder.transformer.layers.";
     gemm(ptr(plan.patches), "vision_encoder.patch_conv.weight", ptr(plan.x), tokens, 2048, 588);
     norm(ptr(plan.x), ptr(plan.x), "vision_encoder.ln_pre.weight", tokens, 2048);
+    if (progress) { Check(k.sync(ord)); progress("vision_encode", 0, VisionSpec::kLayers); }
     for (int layer = 0; layer < VisionSpec::kLayers; ++layer) {
       const std::string p = layer_prefix + std::to_string(layer) + ".";
       norm(ptr(plan.x), ptr(plan.norm), p + "attention_norm.weight", tokens, 2048);

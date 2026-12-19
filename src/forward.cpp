@@ -901,24 +901,34 @@ struct ForwardSession::Impl {
     if(mtp) total+=mtp->StateBytes()+64+2*parent->impl_->c.dim*sizeof(float);
     return total;
   }
-  void CaptureSnapshot(std::uint8_t* data,std::size_t size) {
+  void CaptureSnapshotPiece(std::size_t start, std::span<std::uint8_t> output) {
     auto& model=*parent->impl_;
     std::scoped_lock lock(model.mutex);
     const auto expected=SnapshotBytes();
-    Require(size==expected,"snapshot buffer size mismatch");
+    Require(start<=expected && output.size()<=expected-start,"snapshot piece outside state");
     for(const auto& g:model.gpu)if(g)g->Sync();
-    const std::uint64_t position=pos;
-    const std::uint64_t total=expected;
-    std::memcpy(data,&position,8);
-    std::memcpy(data+8,&total,8);
-    std::size_t offset=16;
+    const std::size_t end=start+output.size();
+    std::size_t offset=0;
+    const auto piece=[&](std::size_t bytes,auto&& copy) {
+      const auto lo=std::max(start,offset),hi=std::min(end,offset+bytes);
+      if(lo<hi) copy(lo-offset,output.subspan(lo-start,hi-lo));
+      offset+=bytes;
+    };
+    const auto write=[&](const void* data,std::size_t bytes) {
+      piece(bytes,[&](std::size_t at,std::span<std::uint8_t> out) {
+        std::memcpy(out.data(),static_cast<const std::uint8_t*>(data)+at,out.size());
+      });
+    };
+    const std::uint64_t header[2]={pos,expected};
+    write(header,sizeof header);
     for(std::size_t i=0;i<states.size();++i) {
       auto& state=states[i];
       const auto& gpu=model.GpuFor(model.layers[i].device);
       const auto copy=[&](const Buffer& buffer) {
-        Require(buffer.owner && buffer.size<=size-offset,"snapshot overflow");
-        gpu.Download(buffer,std::span<std::uint8_t>(data+offset,buffer.size));
-        offset+=buffer.size;
+        Require(bool(buffer.owner),"missing snapshot buffer");
+        piece(buffer.size,[&](std::size_t at,std::span<std::uint8_t> out) {
+          gpu.DownloadAt(buffer,at,out);
+        });
       };
       if(state.gdp.owner) {
         copy(state.history_q);copy(state.history_k);copy(state.history_v);copy(state.gdp);
@@ -927,33 +937,18 @@ struct ForwardSession::Impl {
       }
     }
     if(mtp) {
-      const auto mtp_bytes=mtp->StateBytes();
-      Require(mtp_bytes<=size-offset,"snapshot MTP overflow");
-      mtp->CaptureSnapshot(std::span<std::uint8_t>(data+offset,mtp_bytes));
-      offset+=mtp_bytes;
-      auto write=[&](std::uint64_t value) {
-        Require(sizeof(value)<=size-offset,"snapshot metadata overflow");
-        std::memcpy(data+offset,&value,sizeof(value));
-        offset+=sizeof(value);
-      };
-      write(0x4d54504d45544131ull);
-      write(static_cast<std::uint64_t>(pending_position));
-      write(static_cast<std::uint64_t>(pending_valid?1:0));
-      write(static_cast<std::uint64_t>(pending_written?1:0));
-      write(static_cast<std::uint64_t>(pending_written_token));
-      write(static_cast<std::uint64_t>(pending_written_position));
-      write(static_cast<std::uint64_t>(mtp_prefix_valid?1:0));
-      write(static_cast<std::uint64_t>(final_hidden.size()));
-      auto write_hidden=[&](const std::vector<float>& values) {
-        const auto bytes=values.size()*sizeof(float);
-        Require(bytes<=size-offset,"snapshot hidden overflow");
-        std::memcpy(data+offset,values.data(),bytes);
-        offset+=bytes;
-      };
-      write_hidden(final_hidden);
-      write_hidden(pending_hidden);
+      piece(mtp->StateBytes(),[&](std::size_t at,std::span<std::uint8_t> out) {
+        mtp->CaptureSnapshotPiece(at,out);
+      });
+      const std::uint64_t meta[8]={
+          0x4d54504d45544131ull,pending_position,pending_valid?1ull:0ull,
+          pending_written?1ull:0ull,pending_written_token,pending_written_position,
+          mtp_prefix_valid?1ull:0ull,final_hidden.size()};
+      write(meta,sizeof meta);
+      write(final_hidden.data(),final_hidden.size()*sizeof(float));
+      write(pending_hidden.data(),pending_hidden.size()*sizeof(float));
     }
-    Require(offset==size,"snapshot incomplete");
+    Require(offset==expected,"snapshot incomplete");
   }
   void RestoreSnapshot(const std::uint8_t* data,std::size_t size) {
     auto& model=*parent->impl_;
@@ -1361,7 +1356,8 @@ struct ForwardSession::Impl {
     return logits;
   }
   std::vector<float> Prefill(std::span<const std::uint32_t> tokens,bool want_logits,
-      std::span<const ForwardEmbeddingOverride> overrides={}) {
+      std::span<const ForwardEmbeddingOverride> overrides={},
+      const ForwardSession::PrefillProgress& progress={}) {
     auto& model=*parent->impl_;
     std::scoped_lock lock(model.mutex);
     const auto& c=model.c;
@@ -1386,6 +1382,7 @@ struct ForwardSession::Impl {
     const bool mtp_active=model.mtp&&mtp&&mtp_prefix_valid;
     std::size_t done=0;
     std::size_t chunk_index=0;
+    if(progress)progress(0);
     while(done<tokens.size()) {
       const auto B=std::min(model.options.prefill_chunk_tokens,tokens.size()-done);
       const bool final_chunk=done+B==tokens.size();
@@ -1462,6 +1459,7 @@ struct ForwardSession::Impl {
                      chunk_index,B,chunk_ms,chunk_ms>0?B*1000.0/chunk_ms:0.0);
       ++chunk_index;
       done+=B;
+      if(progress)progress(done);
     }
     Require(override_index==overrides.size(),"embedding override not consumed");
     pos+=tokens.size();valid=true;return logits;
@@ -1519,13 +1517,14 @@ std::vector<float> ForwardSession::Advance(std::uint32_t id,bool logits){return 
 std::vector<float> ForwardSession::Prefill(std::span<const std::uint32_t> tokens) {
   return impl_->Prefill(tokens,true);
 }
-std::vector<float> ForwardSession::Prefill(std::span<const std::uint32_t> tokens,bool want_logits) {
-  return impl_->Prefill(tokens,want_logits);
+std::vector<float> ForwardSession::Prefill(std::span<const std::uint32_t> tokens,bool want_logits,
+    const PrefillProgress& progress) {
+  return impl_->Prefill(tokens,want_logits,{},progress);
 }
 std::vector<float> ForwardSession::PrefillWithEmbeddings(
     std::span<const std::uint32_t> tokens,bool want_logits,
-    std::span<const ForwardEmbeddingOverride> overrides) {
-  return impl_->Prefill(tokens,want_logits,overrides);
+    std::span<const ForwardEmbeddingOverride> overrides,const PrefillProgress& progress) {
+  return impl_->Prefill(tokens,want_logits,overrides,progress);
 }
 ForwardBatchResult ForwardSession::ForwardBatchAllLogits(
     std::span<const std::uint32_t> tokens, bool want_logits) {
@@ -1577,7 +1576,10 @@ std::size_t ForwardSession::position() const noexcept{return impl_->pos;}
 std::size_t ForwardSession::SnapshotBytes() const {return impl_->SnapshotBytes();}
 void ForwardSession::CaptureSnapshot(std::span<std::uint8_t> output) {
   Require(output.size()==impl_->SnapshotBytes(),"snapshot span size mismatch");
-  impl_->CaptureSnapshot(output.data(),output.size());
+  impl_->CaptureSnapshotPiece(0,output);
+}
+void ForwardSession::CaptureSnapshotPiece(std::size_t offset,std::span<std::uint8_t> output) {
+  impl_->CaptureSnapshotPiece(offset,output);
 }
 void ForwardSession::RestoreSnapshot(std::span<const std::uint8_t> input) {
   impl_->RestoreSnapshot(input.data(),input.size());

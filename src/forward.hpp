@@ -4,6 +4,7 @@
 #include "gpu_allocators.hpp"
 
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <span>
 #include <vector>
@@ -81,11 +82,14 @@ class ForwardSession {
   std::vector<float> Advance(std::uint32_t token, bool logits = true);
   std::vector<float> Prefill(std::span<const std::uint32_t> tokens);
   // Chunked causal prefill; set want_logits=false for intermediate chunks.
-  std::vector<float> Prefill(std::span<const std::uint32_t> tokens, bool want_logits);
+  using PrefillProgress = std::function<void(std::size_t)>;
+  std::vector<float> Prefill(std::span<const std::uint32_t> tokens, bool want_logits,
+                             const PrefillProgress& progress = {});
   // Chunked prefill replacing selected token embeddings by absolute position.
   std::vector<float> PrefillWithEmbeddings(
       std::span<const std::uint32_t> tokens, bool want_logits,
-      std::span<const ForwardEmbeddingOverride> overrides);
+      std::span<const ForwardEmbeddingOverride> overrides,
+      const PrefillProgress& progress = {});
   // Transactional batched target verification. Runs one batched layer traversal
   // over candidate tokens [first, drafts...] and returns per-row logits and
   // final hidden states. The target state is tentatively advanced through all
@@ -116,6 +120,7 @@ class ForwardSession {
   std::size_t position() const noexcept;
   std::size_t SnapshotBytes() const;
   void CaptureSnapshot(std::span<std::uint8_t> output);
+  void CaptureSnapshotPiece(std::size_t offset, std::span<std::uint8_t> output);
   void RestoreSnapshot(std::span<const std::uint8_t> input);
   void Reset();
  private:
