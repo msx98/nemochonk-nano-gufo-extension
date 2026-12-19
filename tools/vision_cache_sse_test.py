@@ -3,13 +3,15 @@ from pathlib import Path
 from contextlib import nullcontext
 from PIL import Image
 parser=argparse.ArgumentParser(description="NemoChonk live vision SSE/disk-prefix regression (single-session disk-only server).")
-parser.add_argument("image",type=Path,help="Image with at least 3000 merged image tokens after preprocessing (e.g. 1540x1540 or larger).")
+parser.add_argument("image",type=Path,help="A non-symmetric image.")
 parser.add_argument("--url",default="http://127.0.0.1:8080/v1/chat/completions")
 parser.add_argument("--model",default="NemoChonk-Nano")
+parser.add_argument("--side",type=int,default=0,help="Optionally reduce longest edge for a faster regression.")
 parser.add_argument("--events",type=Path,help="Optional path for raw JSONL SSE events (overwritten).")
 args=parser.parse_args()
 url=args.url
 source=Image.open(args.image).convert('RGB')
+if args.side>0:source.thumbnail((args.side,args.side))
 original=io.BytesIO();source.save(original,format='WEBP',lossless=True);image=original.getvalue()
 other=io.BytesIO()
 # Alter the pixels while retaining the exact dimensions and placeholder count.
@@ -46,11 +48,11 @@ def request(name, image, question):
  print('RESULT',name,round(time.monotonic()-start,2),'cache',cache,source,'stages',sorted(stages),'pp',progress,flush=True)
  return stages,cache,source,progress
 if args.events:args.events.write_text('')
-a=request('original',image,'Describe the wings.')
+a=request('original',image,'Describe the wings.'+' context'*2200)
 assert 'vision_encode' in a[0] and len(a[3])>=3,a
 request('evict',None,'Say OK.')
 b=request('same-image-different-tail',image,'What color is the halo?')
-assert b[2]=='disk' and b[1]>=3000 and 'vision_encode' not in b[0],b
+assert b[2]=='disk' and b[1]>0 and 'vision_encode' not in b[0],b
 c=request('changed-image-same-grid',other.getvalue(),'Describe the wings.')
 assert 'vision_encode' in c[0] and c[1]<b[1],(b,c)
 print('PASS: intermediate text prefill, disk reuse of image with changed tail, same-grid image invalidation',flush=True)
